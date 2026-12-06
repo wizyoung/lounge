@@ -22,6 +22,8 @@ func moveAppMainWindowToDisplay(int32, string, uint32) error {
 	return errors.New("仅在 macOS 上可用")
 }
 
+func restoreMovedVirtualWindows() {}
+
 func readSystemClipboardText() string { return "" }
 
 func writeSystemClipboardText(string) error {

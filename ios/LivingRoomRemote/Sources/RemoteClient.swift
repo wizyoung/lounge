@@ -1367,6 +1367,12 @@ final class RemoteClient: ObservableObject {
         sendCommand(RemoteCommand(kind: "pointer-lock-display", value: "\(max(0, displayID))"))
     }
 
+    /// Relocates / summons macOS's System Dock onto the currently viewed Screen Share display
+    /// by pushing downward pressure at its bottom center edge.
+    func summonMacDock(onDisplayID displayID: Int) {
+        sendCommand(RemoteCommand(kind: "pointer-summon-dock", value: "\(max(0, displayID))"))
+    }
+
     /// Streams Unicode text (English, Chinese, Emoji, URLs) to whichever macOS app currently has focus.
     func sendTypeText(_ text: String, submit: Bool = false, directKeys: Bool = false) {
         sendCommand(RemoteCommand(
@@ -1510,7 +1516,7 @@ final class RemoteClient: ObservableObject {
                 var apps: [MacRunningApp]?
             }
             let decoded = try JSONDecoder().decode(AppsResp.self, from: data)
-            if let apps = decoded.apps {
+            if let apps = decoded.apps, self.runningApps != apps {
                 self.runningApps = apps
             }
         } catch {}

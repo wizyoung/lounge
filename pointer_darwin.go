@@ -1009,6 +1009,72 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 	}
 
 	switch command.Kind {
+	case "pointer-summon-dock":
+		var targetRect cgRect
+		var targetID uint32
+		rawID := strings.TrimSpace(command.Value)
+		if rawID != "" && rawID != "0" {
+			if parsedID, err := strconv.ParseUint(rawID, 10, 32); err == nil && quartz.displayBounds != nil {
+				r := quartz.displayBounds(uint32(parsedID))
+				if r.Size.W > 1 && r.Size.H > 1 {
+					targetRect = r
+					targetID = uint32(parsedID)
+				}
+			}
+		}
+		if targetRect.Size.W <= 1 {
+			smoothPointer.mu.Lock()
+			if r, ok := lockedDisplayRectLocked(); ok {
+				targetRect = r
+				targetID = smoothPointer.lockedDisplayID
+			}
+			smoothPointer.mu.Unlock()
+		}
+		if targetRect.Size.W <= 1 && quartz.displayBounds != nil && quartz.mainDisplayID != nil {
+			targetID = quartz.mainDisplayID()
+			targetRect = quartz.displayBounds(targetID)
+		}
+		if targetRect.Size.W <= 1 || targetRect.Size.H <= 1 {
+			return nil
+		}
+
+		// Authentic macOS multi-monitor Dock summon: place cursor at bottom-center of target display
+		// and apply sustained downward delta pressure (moveDY > 0) against the bottom edge!
+		bottomX := math.Round(targetRect.Origin.X + targetRect.Size.W/2)
+		bottomY := math.Round(targetRect.Origin.Y + targetRect.Size.H - 1)
+		approachPt := cursorPoint{X: bottomX, Y: bottomY - 12}
+		edgePt := cursorPoint{X: bottomX, Y: bottomY}
+
+		smoothPointer.mu.Lock()
+		smoothPointer.curX = edgePt.X
+		smoothPointer.curY = edgePt.Y
+		smoothPointer.lastRoundX = edgePt.X
+		smoothPointer.lastRoundY = edgePt.Y
+		smoothPointer.pendingDX = 0
+		smoothPointer.pendingDY = 0
+		smoothPointer.initialized = true
+		smoothPointer.lastActive = time.Now()
+		smoothPointer.mu.Unlock()
+
+		warpCursorHard(approachPt, targetID)
+		_ = emitMouseEvent(approachPt, 5, 0, 0, 0, 6)
+		time.Sleep(25 * time.Millisecond)
+		warpCursorHard(edgePt, targetID)
+		for i := 0; i < 7; i++ {
+			_ = emitMouseEvent(edgePt, 5, 0, 0, 0, 24)
+			time.Sleep(42 * time.Millisecond)
+		}
+		restPt := cursorPoint{X: bottomX, Y: math.Max(targetRect.Origin.Y+40, bottomY-40)}
+		smoothPointer.mu.Lock()
+		smoothPointer.curX = restPt.X
+		smoothPointer.curY = restPt.Y
+		smoothPointer.lastRoundX = restPt.X
+		smoothPointer.lastRoundY = restPt.Y
+		smoothPointer.lastActive = time.Now()
+		smoothPointer.mu.Unlock()
+		_ = emitMouseEvent(restPt, 5, 0, 0, 0, -40)
+		return nil
+
 	case "pointer-lock-display":
 		rawID := strings.TrimSpace(command.Value)
 		invalidateDisplayBoundsCache()
@@ -1150,9 +1216,10 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		}
 
 		// Clean LAN / USB / AWDL: ZERO-LAG direct 1:1 passthrough (~2ms total latency)
+		rawTargetY := smoothPointer.curY + command.DY
 		nextPt := clampForPointerLocked(cursorPoint{
 			X: smoothPointer.curX + command.DX,
-			Y: smoothPointer.curY + command.DY,
+			Y: rawTargetY,
 		}, bounds)
 		smoothPointer.curX = nextPt.X
 		smoothPointer.curY = nextPt.Y
@@ -1160,6 +1227,11 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		newRoundY := math.Round(nextPt.Y)
 		moveDX := int64(newRoundX - smoothPointer.lastRoundX)
 		moveDY := int64(newRoundY - smoothPointer.lastRoundY)
+		// Preserve downward edge pressure (moveDY > 0) when pushing against bottom screen edge
+		// so macOS naturally lets users summon / pull the System Dock to the current monitor!
+		if command.DY > 0.5 && rawTargetY > nextPt.Y+0.25 && moveDY <= 0 {
+			moveDY = max(int64(1), int64(math.Round(command.DY)))
+		}
 		smoothPointer.lastRoundX = newRoundX
 		smoothPointer.lastRoundY = newRoundY
 		isDragging := smoothPointer.dragging

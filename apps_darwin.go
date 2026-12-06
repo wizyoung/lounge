@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -288,6 +289,162 @@ func activateRunningMacApp(pid int32, bundleID string) error {
 	return errors.New("无法激活目标应用")
 }
 
+var savedVirtualWindows struct {
+	mu     sync.Mutex
+	frames map[int32]mygo.Rectangle
+}
+
+func readAXWindowFrame(axWin uintptr) (mygo.Rectangle, bool) {
+	if axWin == 0 || !loadAXBridge() || axBridge.axValueGetVal == nil {
+		return mygo.Rectangle{}, false
+	}
+	const (
+		kAXValueCGPointType int32 = 1
+		kAXValueCGSizeType  int32 = 2
+	)
+	attrPos := makeCFStr("AXPosition")
+	attrSize := makeCFStr("AXSize")
+	defer axBridge.cfRelease(attrPos)
+	defer axBridge.cfRelease(attrSize)
+
+	var posRef, sizeRef uintptr
+	if axBridge.axCopyAttr(axWin, attrPos, &posRef) != 0 || posRef == 0 {
+		return mygo.Rectangle{}, false
+	}
+	defer axBridge.cfRelease(posRef)
+	if axBridge.axCopyAttr(axWin, attrSize, &sizeRef) != 0 || sizeRef == 0 {
+		return mygo.Rectangle{}, false
+	}
+	defer axBridge.cfRelease(sizeRef)
+
+	var pt cursorPoint
+	var sz cgSize
+	if !axBridge.axValueGetVal(posRef, kAXValueCGPointType, unsafe.Pointer(&pt)) {
+		return mygo.Rectangle{}, false
+	}
+	if !axBridge.axValueGetVal(sizeRef, kAXValueCGSizeType, unsafe.Pointer(&sz)) {
+		return mygo.Rectangle{}, false
+	}
+	if sz.W < 100 || sz.H < 100 {
+		return mygo.Rectangle{}, false
+	}
+	return mygo.Rectangle{
+		X:      int(pt.X),
+		Y:      int(pt.Y),
+		Width:  int(sz.W),
+		Height: int(sz.H),
+	}, true
+}
+
+func setAXWindowExactFrame(axWin uintptr, r mygo.Rectangle) {
+	if axWin == 0 || r.Width < 100 || r.Height < 100 || !loadAXBridge() {
+		return
+	}
+	const (
+		kAXValueCGPointType int32 = 1
+		kAXValueCGSizeType  int32 = 2
+	)
+	pt := cursorPoint{X: float64(r.X), Y: float64(r.Y)}
+	sz := cgSize{W: float64(r.Width), H: float64(r.Height)}
+	attrPos := makeCFStr("AXPosition")
+	attrSize := makeCFStr("AXSize")
+	defer axBridge.cfRelease(attrPos)
+	defer axBridge.cfRelease(attrSize)
+
+	valPos1 := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt))
+	valSize := axBridge.axValueCreate(kAXValueCGSizeType, unsafe.Pointer(&sz))
+	valPos2 := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt))
+	if valPos1 != 0 {
+		defer axBridge.cfRelease(valPos1)
+	}
+	if valSize != 0 {
+		defer axBridge.cfRelease(valSize)
+	}
+	if valPos2 != 0 {
+		defer axBridge.cfRelease(valPos2)
+	}
+	if valPos1 == 0 || valSize == 0 || valPos2 == 0 {
+		return
+	}
+	_ = axBridge.axSetAttr(axWin, attrPos, valPos1)
+	_ = axBridge.axSetAttr(axWin, attrSize, valSize)
+	_ = axBridge.axSetAttr(axWin, attrPos, valPos2)
+	// Verify & re-enforce once after Chromium/Electron finishes display-change layout
+	for attempt := 0; attempt < 2; attempt++ {
+		time.Sleep(65 * time.Millisecond)
+		if actual, ok := readAXWindowFrame(axWin); ok {
+			if absInt(actual.X-r.X) <= 10 && absInt(actual.Width-r.Width) <= 14 && absInt(actual.Height-r.Height) <= 16 {
+				return
+			}
+		}
+		_ = axBridge.axSetAttr(axWin, attrPos, valPos1)
+		_ = axBridge.axSetAttr(axWin, attrSize, valSize)
+		_ = axBridge.axSetAttr(axWin, attrPos, valPos2)
+	}
+}
+
+func rememberVirtualWindowFrame(pid int32, axWin uintptr) {
+	if pid <= 0 || axWin == 0 {
+		return
+	}
+	orig, ok := readAXWindowFrame(axWin)
+	if !ok {
+		return
+	}
+	savedVirtualWindows.mu.Lock()
+	if savedVirtualWindows.frames == nil {
+		savedVirtualWindows.frames = make(map[int32]mygo.Rectangle)
+	}
+	if _, exists := savedVirtualWindows.frames[pid]; !exists {
+		savedVirtualWindows.frames[pid] = orig
+	}
+	savedVirtualWindows.mu.Unlock()
+}
+
+// restoreMovedVirtualWindows returns any app windows that were squeezed onto a narrow Virtual Display
+// back to their exact original display position and size when Virtual Display closes.
+func restoreMovedVirtualWindows() {
+	savedVirtualWindows.mu.Lock()
+	if len(savedVirtualWindows.frames) == 0 {
+		savedVirtualWindows.mu.Unlock()
+		return
+	}
+	snapshot := savedVirtualWindows.frames
+	savedVirtualWindows.frames = nil
+	savedVirtualWindows.mu.Unlock()
+
+	if !loadAXBridge() || !pointerPermissionFast() {
+		return
+	}
+	attrFocused := makeCFStr("AXFocusedWindow")
+	attrWins := makeCFStr("AXWindows")
+	defer axBridge.cfRelease(attrFocused)
+	defer axBridge.cfRelease(attrWins)
+
+	for pid, frame := range snapshot {
+		axApp := axBridge.axCreateApp(pid)
+		if axApp == 0 {
+			continue
+		}
+		var winRef uintptr
+		if axBridge.axCopyAttr(axApp, attrFocused, &winRef) == 0 && winRef != 0 {
+			setAXWindowExactFrame(winRef, frame)
+			axBridge.cfRelease(winRef)
+		} else {
+			var arr uintptr
+			if axBridge.axCopyAttr(axApp, attrWins, &arr) == 0 && arr != 0 {
+				if axBridge.cfArrCount(arr) > 0 {
+					if first := axBridge.cfArrAt(arr, 0); first != 0 {
+						setAXWindowExactFrame(first, frame)
+					}
+				}
+				axBridge.cfRelease(arr)
+			}
+		}
+		axBridge.cfRelease(axApp)
+	}
+}
+
 // moveAppMainWindowToDisplay relocates an application's frontmost standard window cleanly onto targetDisplayID
 // (fitting even narrow portrait Virtual Displays!) and activates the app.
 func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint32) error {
@@ -334,6 +491,7 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 	defer axBridge.cfRelease(attrFront)
 	defer axBridge.cfRelease(actRaise)
 
+	isCompactTarget := targetArea.Width <= 960 || targetArea.Height > targetArea.Width
 	var winRef uintptr
 	if axBridge.axCopyAttr(axApp, attrFocused, &winRef) != 0 || winRef == 0 {
 		var arr uintptr
@@ -341,6 +499,9 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 			if axBridge.cfArrCount(arr) > 0 {
 				first := axBridge.cfArrAt(arr, 0)
 				if first != 0 {
+					if isCompactTarget {
+						rememberVirtualWindowFrame(pid, first)
+					}
 					// Move directly while arr owns the ref
 					moveAXWindowToFitDisplay(first, targetArea)
 					axBridge.axSetAttr(first, attrMain, axBridge.cfBoolTrue)
@@ -355,6 +516,9 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 	}
 	defer axBridge.cfRelease(winRef)
 
+	if isCompactTarget {
+		rememberVirtualWindowFrame(pid, winRef)
+	}
 	moveAXWindowToFitDisplay(winRef, targetArea)
 	axBridge.axSetAttr(winRef, attrMain, axBridge.cfBoolTrue)
 	axBridge.axPerform(winRef, actRaise)
@@ -362,8 +526,11 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 	return nil
 }
 
-// moveAXWindowToFitDisplay fills narrow/portrait virtual displays neatly (~96% width)
-// and centers cleanly on standard widescreen monitors.
+// moveAXWindowToFitDisplay fits windows cleanly inside narrow/portrait virtual displays
+// AND widescreen monitors — handling Chrome/Electron async screen-change constraints by:
+// 1. Exiting native macOS FullScreen first if active
+// 2. Pre-shrinking to target width/height before moving across displays
+// 3. Moving to target display, waiting for AppKit screen-change settle, then re-enforcing exact size & position!
 func moveAXWindowToFitDisplay(axWin uintptr, targetArea mygo.Rectangle) bool {
 	if axWin == 0 || targetArea.Width <= 0 || targetArea.Height <= 0 || !loadAXBridge() {
 		return false
@@ -372,12 +539,26 @@ func moveAXWindowToFitDisplay(axWin uintptr, targetArea mygo.Rectangle) bool {
 		kAXValueCGPointType int32 = 1
 		kAXValueCGSizeType  int32 = 2
 	)
+
+	// If window is currently in native macOS FullScreen, exit FullScreen first so AXSize/AXPosition can take effect!
+	attrFS := makeCFStr("AXFullScreen")
+	var fsVal uintptr
+	if axBridge.axCopyAttr(axWin, attrFS, &fsVal) == 0 && fsVal != 0 {
+		isFS := (fsVal == axBridge.cfBoolTrue)
+		axBridge.cfRelease(fsVal)
+		if isFS {
+			_ = axBridge.axSetAttr(axWin, attrFS, axBridge.cfBoolFalse)
+			time.Sleep(380 * time.Millisecond)
+		}
+	}
+	axBridge.cfRelease(attrFS)
+
 	var x, y, w, h int
-	if targetArea.Width <= 900 || targetArea.Height > targetArea.Width {
+	if targetArea.Width <= 960 || targetArea.Height > targetArea.Width {
 		// Portrait / compact virtual display: fill edge-to-edge cleanly!
 		margin := 4
-		w = max(240, targetArea.Width-margin*2)
-		h = max(240, targetArea.Height-margin*2)
+		w = max(320, targetArea.Width-margin*2)
+		h = max(320, targetArea.Height-margin*2)
 		x = targetArea.X + margin
 		y = targetArea.Y + margin
 	} else {
@@ -385,33 +566,62 @@ func moveAXWindowToFitDisplay(axWin uintptr, targetArea mygo.Rectangle) bool {
 		x, y, w, h = inset.X, inset.Y, inset.Width, inset.Height
 	}
 
-	pt := cursorPoint{X: float64(x), Y: float64(y)}
-	sz := cgSize{W: float64(w), H: float64(h)}
-
+	targetRect := mygo.Rectangle{X: x, Y: y, Width: w, Height: h}
 	attrPos := makeCFStr("AXPosition")
 	attrSize := makeCFStr("AXSize")
 	defer axBridge.cfRelease(attrPos)
 	defer axBridge.cfRelease(attrSize)
 
-	valPos1 := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt))
-	valSize := axBridge.axValueCreate(kAXValueCGSizeType, unsafe.Pointer(&sz))
-	valPos2 := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt))
-	if valPos1 != 0 {
-		defer axBridge.cfRelease(valPos1)
+	applySize := func(sz cgSize) {
+		if v := axBridge.axValueCreate(kAXValueCGSizeType, unsafe.Pointer(&sz)); v != 0 {
+			_ = axBridge.axSetAttr(axWin, attrSize, v)
+			axBridge.cfRelease(v)
+		}
 	}
-	if valSize != 0 {
-		defer axBridge.cfRelease(valSize)
+	applyPos := func(pt cursorPoint) {
+		if v := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt)); v != 0 {
+			_ = axBridge.axSetAttr(axWin, attrPos, v)
+			axBridge.cfRelease(v)
+		}
 	}
-	if valPos2 != 0 {
-		defer axBridge.cfRelease(valPos2)
+
+	pt := cursorPoint{X: float64(targetRect.X), Y: float64(targetRect.Y)}
+	sz := cgSize{W: float64(targetRect.Width), H: float64(targetRect.Height)}
+
+	// Step 1: Pre-shrink width/height BEFORE crossing display boundaries so Chrome doesn't overflow right edge
+	if cur, ok := readAXWindowFrame(axWin); ok && (cur.Width > targetRect.Width || cur.Height > targetRect.Height) {
+		applySize(cgSize{
+			W: float64(min(cur.Width, targetRect.Width)),
+			H: float64(min(cur.Height, targetRect.Height)),
+		})
 	}
-	if valPos1 == 0 || valSize == 0 || valPos2 == 0 {
-		return false
+	// Step 2: Move to target display + set target size
+	applyPos(pt)
+	applySize(sz)
+	applyPos(pt)
+
+	// Step 3: Wait for Chromium/Electron NSWindowDidChangeScreenNotification and verify/re-enforce exact bounds
+	for attempt := 0; attempt < 3; attempt++ {
+		time.Sleep(55 * time.Millisecond)
+		if actual, ok := readAXWindowFrame(axWin); ok {
+			posOK := absInt(actual.X-targetRect.X) <= 8 && absInt(actual.Y-targetRect.Y) <= 12
+			sizeOK := actual.Width <= targetArea.Width && absInt(actual.Width-targetRect.Width) <= 16 && absInt(actual.Height-targetRect.Height) <= 24
+			if posOK && sizeOK {
+				return true
+			}
+		}
+		applySize(sz)
+		applyPos(pt)
+		applySize(sz)
 	}
-	_ = axBridge.axSetAttr(axWin, attrPos, valPos1)
-	_ = axBridge.axSetAttr(axWin, attrSize, valSize)
-	_ = axBridge.axSetAttr(axWin, attrPos, valPos2)
 	return true
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // readSystemClipboardText reads plain UTF-8 text from macOS NSPasteboard.generalPasteboard

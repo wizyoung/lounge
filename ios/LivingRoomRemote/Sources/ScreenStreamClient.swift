@@ -130,18 +130,41 @@ private final class H264DecodeState: @unchecked Sendable {
     }
 }
 
+/// Isolated 1Hz stream telemetry so live FPS / bitrate ticks NEVER trigger parent SwiftUI
+/// view-tree re-renders or flicker open Menus and toolbar buttons!
+@MainActor
+final class StreamLiveStats: ObservableObject {
+    @Published var liveFPS: Int = 0
+    @Published var liveMbps: Double = 0
+
+    func update(fps: Int, mbps: Double) {
+        if liveFPS != fps {
+            liveFPS = fps
+        }
+        let rounded = (mbps * 20.0).rounded() / 20.0
+        if abs(liveMbps - rounded) >= 0.04 {
+            liveMbps = rounded
+        }
+    }
+
+    func reset() {
+        if liveFPS != 0 { liveFPS = 0 }
+        if liveMbps != 0 { liveMbps = 0 }
+    }
+}
+
 /// Hardware-accelerated H.264 screen stream receiver backed by AVSampleBufferDisplayLayer
 /// (`sampleBufferRenderer` API for iOS 17 / 18 / 26+ forward compatibility, zero Annex-B copy).
 @MainActor
 final class ScreenStreamClient: ObservableObject {
+    let stats = StreamLiveStats()
+
     @Published var status: ScreenStreamStatus = .idle
     @Published var quality: StreamQuality = .hd
     @Published var videoSize: CGSize = CGSize(width: 1920, height: 1080)
     @Published var displayFrame: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     @Published var activeDisplayID: Int = 0
     @Published var displays: [StreamDisplayInfo] = []
-    @Published var liveFPS: Int = 0
-    @Published var liveMbps: Double = 0
     @Published var codecLabel: String = "H.265"
     @Published var audioEnabled: Bool = false
     @Published var audioOnlyMode: Bool = false
@@ -150,12 +173,9 @@ final class ScreenStreamClient: ObservableObject {
     @Published var virtualDisplayID: Int = 0
     @Published var virtualDisplayRequested: Bool = false
     @Published var virtualDisplayNotice: String? = nil
-    @Published var activeROIRect: CGRect? = nil
-    @Published var activeROIDisplayFrame: CGRect? = nil
     @Published var lastErrorDetail: String? = nil
 
-    private var roiEpoch: Int = 0
-    private var virtualLogicalSize: CGSize = CGSize(width: 540, height: 1080)
+    private var virtualLogicalSize: CGSize = CGSize(width: 720, height: 1440)
 
     // Dedicated high-priority decode queue; never blocks SwiftUI main thread
     private let decodeQueue = DispatchQueue(label: "livingroom.screen.decode", qos: .userInteractive)
@@ -347,9 +367,6 @@ final class ScreenStreamClient: ObservableObject {
         virtualDisplayID = 0
         virtualDisplayRequested = false
         virtualDisplayNotice = nil
-        activeROIRect = nil
-        activeROIDisplayFrame = nil
-        roiEpoch += 1
         let state = decodeState
         decodeQueue.async {
             state.formatDesc = nil
@@ -364,8 +381,7 @@ final class ScreenStreamClient: ObservableObject {
             layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
         }
         status = .idle
-        liveFPS = 0
-        liveMbps = 0
+        stats.reset()
     }
 
     func handleForegroundResume() {
@@ -390,9 +406,6 @@ final class ScreenStreamClient: ObservableObject {
     func switchQuality(_ next: StreamQuality) {
         guard next != quality else { return }
         quality = next
-        activeROIRect = nil
-        activeROIDisplayFrame = nil
-        roiEpoch += 1
         if case .streaming = status {
             let state = decodeState
             decodeQueue.async {
@@ -414,9 +427,6 @@ final class ScreenStreamClient: ObservableObject {
         virtualDisplayRequested = false
         virtualDisplayActive = false
         virtualDisplayID = 0
-        activeROIRect = nil
-        activeROIDisplayFrame = nil
-        roiEpoch += 1
         let state = decodeState
         decodeQueue.async {
             state.resetPacing()
@@ -437,9 +447,6 @@ final class ScreenStreamClient: ObservableObject {
         }
         virtualDisplayRequested = enabled
         virtualDisplayNotice = nil
-        activeROIRect = nil
-        activeROIDisplayFrame = nil
-        roiEpoch += 1
         let state = decodeState
         decodeQueue.async {
             state.resetPacing()
@@ -461,9 +468,6 @@ final class ScreenStreamClient: ObservableObject {
         let newH = Int(viewportSize.height.rounded())
         guard abs(oldW - newW) >= 24 || abs(oldH - newH) >= 24 else { return }
         virtualLogicalSize = viewportSize
-        activeROIRect = nil
-        activeROIDisplayFrame = nil
-        roiEpoch += 1
         if case .streaming = status {
             let state = decodeState
             decodeQueue.async {
@@ -476,34 +480,6 @@ final class ScreenStreamClient: ObservableObject {
 
     func requestKeyframe() {
         sendControl(["cmd": "keyframe"])
-    }
-
-    /// Requests live zoom ROI High-DPI resampling on Mac (pass nil to reset to full display).
-    func setROI(normalizedRect: CGRect?) {
-        guard !audioOnlyMode, case .streaming = status else { return }
-        roiEpoch += 1
-        let epoch = roiEpoch
-        if let r = normalizedRect, r.width > 0.05, r.height > 0.05, r.width < 0.96 || r.height < 0.96 {
-            sendControl([
-                "cmd": "roi",
-                "x": Double(r.origin.x),
-                "y": Double(r.origin.y),
-                "w": Double(r.size.width),
-                "h": Double(r.size.height),
-                "epoch": epoch,
-            ])
-        } else {
-            activeROIRect = nil
-            activeROIDisplayFrame = nil
-            sendControl([
-                "cmd": "roi",
-                "x": 0.0,
-                "y": 0.0,
-                "w": 0.0,
-                "h": 0.0,
-                "epoch": epoch,
-            ])
-        }
     }
 
     private func sendConfig() {
@@ -806,8 +782,7 @@ final class ScreenStreamClient: ObservableObject {
                     }
                     Task { @MainActor in
                         guard let self else { return }
-                        self.liveFPS = fps
-                        self.liveMbps = mbps
+                        self.stats.update(fps: fps, mbps: mbps)
                         if needKeyframeKick, case .streaming = self.status, !self.audioOnlyMode {
                             self.requestKeyframe()
                         }
@@ -901,30 +876,7 @@ final class ScreenStreamClient: ObservableObject {
                 if !parsedDisplays.isEmpty {
                     self.displays = parsedDisplays
                 }
-                self.activeROIRect = nil
-                self.activeROIDisplayFrame = nil
                 self.status = .streaming
-            }
-        } else if msgType == "roi" {
-            let active = (obj["active"] as? Bool) ?? false
-            let epoch = (obj["epoch"] as? NSNumber)?.intValue ?? 0
-            let rx = (obj["x"] as? NSNumber)?.doubleValue ?? 0
-            let ry = (obj["y"] as? NSNumber)?.doubleValue ?? 0
-            let rw = (obj["w"] as? NSNumber)?.doubleValue ?? 0
-            let rh = (obj["h"] as? NSNumber)?.doubleValue ?? 0
-            let nx = (obj["normX"] as? NSNumber)?.doubleValue ?? 0
-            let ny = (obj["normY"] as? NSNumber)?.doubleValue ?? 0
-            let nw = (obj["normW"] as? NSNumber)?.doubleValue ?? 0
-            let nh = (obj["normH"] as? NSNumber)?.doubleValue ?? 0
-            Task { @MainActor in
-                guard epoch == 0 || epoch >= self.roiEpoch else { return }
-                if active && rw > 10 && rh > 10 && nw > 0.05 && nh > 0.05 {
-                    self.activeROIDisplayFrame = CGRect(x: rx, y: ry, width: rw, height: rh)
-                    self.activeROIRect = CGRect(x: nx, y: ny, width: nw, height: nh)
-                } else {
-                    self.activeROIRect = nil
-                    self.activeROIDisplayFrame = nil
-                }
             }
         } else if msgType == "virtual_notice" {
             let msg = (obj["message"] as? String) ?? ""

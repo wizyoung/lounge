@@ -22,6 +22,137 @@ enum ScreenControlMode: String {
     }
 }
 
+private final class AppIconCache {
+    static let shared = AppIconCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    func image(for dataURI: String?) -> UIImage? {
+        guard let raw = dataURI, !raw.isEmpty else { return nil }
+        let key = raw as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        let b64: String
+        if let comma = raw.firstIndex(of: ",") {
+            b64 = String(raw[raw.index(after: comma)...])
+        } else {
+            b64 = raw
+        }
+        guard let data = Data(base64Encoded: b64), let img = UIImage(data: data) else { return nil }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+}
+
+/// Isolated 1Hz status pill so FPS updates NEVER re-render ScreenShareView or flicker open Menus!
+private struct StreamLiveStatusPill: View {
+    @ObservedObject var stats: StreamLiveStats
+    let status: ScreenStreamStatus
+    let videoSize: CGSize
+    let statusDotColor: Color
+    let showStreamStats: Bool
+    let accentColor: Color
+    let onTap: () -> Void
+
+    private var compactText: String {
+        switch status {
+        case .streaming:
+            let w = Int(videoSize.width)
+            let h = Int(videoSize.height)
+            let longEdge = max(w, h)
+            let resTag: String
+            if longEdge >= 3200 {
+                resTag = "4K"
+            } else if longEdge >= 2200 {
+                resTag = "2K"
+            } else if longEdge >= 1600 {
+                resTag = "1080p"
+            } else {
+                resTag = "720p"
+            }
+            return stats.liveFPS > 0 ? "\(stats.liveFPS)fps · \(resTag)" : resTag
+        case .connecting: return "连接中"
+        case .reconnecting: return "重连中"
+        case .permissionDenied: return "需权限"
+        case .screenLocked: return "已锁屏"
+        case .error: return "连接失败"
+        case .idle: return "准备中"
+        }
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 6.5, height: 6.5)
+                Text(compactText)
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .background(Color.white.opacity(showStreamStats ? 0.18 : 0.09), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    showStreamStats ? accentColor.opacity(0.75) : .white.opacity(0.12),
+                    lineWidth: 0.8
+                )
+            )
+        }
+    }
+}
+
+private struct LandscapeLiveFPSBadge: View {
+    @ObservedObject var stats: StreamLiveStats
+    let statusDotColor: Color
+    let showStreamStats: Bool
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(spacing: 2) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 7, height: 7)
+                Text(stats.liveFPS > 0 ? "\(stats.liveFPS)" : "--")
+                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+            .frame(width: 34, height: 34)
+            .background(Color.white.opacity(showStreamStats ? 0.18 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+}
+
+private struct StreamLiveMetricRows: View {
+    @ObservedObject var stats: StreamLiveStats
+    let targetFPS: Int
+    let maxMbps: Double
+
+    var body: some View {
+        Group {
+            row("实时帧率", "\(stats.liveFPS) fps / 目标 \(targetFPS) fps")
+            row("实时码率", String(format: "%.2f Mbps（上限 %.1f Mbps）", stats.liveMbps, maxMbps))
+        }
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(width: 62, alignment: .leading)
+            Text(value)
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 struct ScreenShareView: View {
     @EnvironmentObject var client: RemoteClient
     @Environment(\.dismiss) private var dismiss
@@ -30,17 +161,11 @@ struct ScreenShareView: View {
     var initialAudioEnabled: Bool = false
 
     @AppStorage("lr.screenShareDisplayID") private var savedScreenDisplayID: Int = 0
-    @AppStorage("lr.screenShareROIEnabled") private var roiResamplingEnabled: Bool = false
     @AppStorage("lr.screenShareVirtualDisplayBeta") private var virtualDisplayBetaDefault: Bool = false
     @StateObject private var stream = ScreenStreamClient()
     @State private var controlMode: ScreenControlMode = .directTouch
     @State private var zoomScale: CGFloat = 1.0
-    @State private var viewportNormRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-    @State private var stageViewportSize: CGSize = CGSize(width: 540, height: 1080)
     @State private var virtualResizeTask: Task<Void, Never>? = nil
-    @State private var minimapPanTick: Int = 0
-    @State private var minimapPanCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
-    @State private var roiDebounceTask: Task<Void, Never>? = nil
     @State private var resetZoomTick: Int = 0
     @State private var hudVisible: Bool = true
     @State private var showRunningAppsTray: Bool = false
@@ -79,25 +204,6 @@ struct ScreenShareView: View {
 
     private var macPointerInputActive: Bool {
         !client.selfLoopbackProtected && isStreamingLive
-    }
-
-    private var effectiveZoomScale: CGFloat {
-        if let roi = stream.activeROIRect, max(roi.width, roi.height) > 0.05 {
-            return max(zoomScale, 1.0 / max(roi.width, roi.height))
-        }
-        return zoomScale
-    }
-
-    private var minimapNormalizedRect: CGRect {
-        if let roi = stream.activeROIRect {
-            // Compose local scrollView viewport inside active ROI rect
-            let vx = roi.origin.x + viewportNormRect.origin.x * roi.size.width
-            let vy = roi.origin.y + viewportNormRect.origin.y * roi.size.height
-            let vw = viewportNormRect.size.width * roi.size.width
-            let vh = viewportNormRect.size.height * roi.size.height
-            return CGRect(x: vx, y: vy, width: vw, height: vh)
-        }
-        return viewportNormRect
     }
 
     private var hasAnyStickyModifier: Bool {
@@ -145,8 +251,6 @@ struct ScreenShareView: View {
             startAppPolling()
         }
         .onDisappear {
-            roiDebounceTask?.cancel()
-            roiDebounceTask = nil
             virtualResizeTask?.cancel()
             virtualResizeTask = nil
             appPollTask?.cancel()
@@ -203,32 +307,18 @@ struct ScreenShareView: View {
                 }
             }
         }
-        .onChange(of: roiResamplingEnabled) { _, enabled in
-            if !enabled && stream.activeROIRect != nil {
-                stream.setROI(normalizedRect: nil)
-            } else if enabled && zoomScale >= 1.35 {
-                scheduleROISync(scale: zoomScale, normRect: viewportNormRect)
-            }
-        }
-        .onChange(of: stream.activeROIRect) { oldROI, newROI in
-            // Synchronize scrollView back to 1.0x when ROI stream becomes active so we never double-zoom!
-            if oldROI == nil && newROI != nil {
-                resetZoomTick += 1
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             updateIsLandscapeFlag()
         }
-        .onChange(of: isLandscape) { _, _ in
+        .onChange(of: isLandscape) { _, landscape in
             showRunningAppsTray = false
-        }
-        .onChange(of: stageViewportSize) { _, newSize in
-            guard stream.virtualDisplayRequested, newSize.width >= 200, newSize.height >= 200 else { return }
+            // Only resize Virtual Display on genuine Portrait <-> Landscape flips (never on toolbar/keyboard height ticks!)
+            guard stream.virtualDisplayRequested else { return }
             virtualResizeTask?.cancel()
             virtualResizeTask = Task {
-                try? await Task.sleep(for: .milliseconds(380))
+                try? await Task.sleep(for: .milliseconds(320))
                 guard !Task.isCancelled else { return }
-                stream.updateVirtualDisplaySize(preferredVirtualLogicalSize(for: newSize))
+                stream.updateVirtualDisplaySize(preferredVirtualLogicalSize(landscape: landscape))
             }
         }
         .onChange(of: stream.virtualDisplayNotice) { _, notice in
@@ -311,19 +401,8 @@ struct ScreenShareView: View {
                 macPointerCaptureEnabled: macPointerInputActive,
                 accent: UIColor(accentColor),
                 resetZoomTick: resetZoomTick,
-                minimapPanTick: minimapPanTick,
-                minimapPanCenter: minimapPanCenter,
-                onViewportChanged: { scale, normRect in
+                onZoomChanged: { scale in
                     zoomScale = scale
-                    viewportNormRect = normRect
-                },
-                onViewportGestureEnded: { scale, normRect in
-                    zoomScale = scale
-                    viewportNormRect = normRect
-                    scheduleROISync(scale: scale, normRect: normRect)
-                },
-                onClearROI: {
-                    resetZoomAndROI()
                 },
                 onExitScreenShare: {
                     inlineKeyboardActive = false
@@ -364,13 +443,29 @@ struct ScreenShareView: View {
             .padding(.top, 10)
             .allowsHitTesting(showStreamStats || client.selfLoopbackProtected)
 
-            // Live Draggable PiP Minimap when zoomed in or ROI High-DPI active
-            if effectiveZoomScale > 1.15 || stream.activeROIRect != nil {
+            // Clean, non-intrusive 1-tap Reset Zoom capsule (ONLY when locally zoomed in)
+            if zoomScale > 1.08 {
                 VStack {
                     Spacer()
                     HStack {
                         Spacer()
-                        pipMinimapOverlay
+                        Button {
+                            Haptics.shared.tap()
+                            resetZoomTick += 1
+                            zoomScale = 1.0
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(String(format: "%.1f× 复位", zoomScale))
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.94), in: Capsule())
+                            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                        }
                     }
                 }
                 .padding(.trailing, 12)
@@ -411,21 +506,6 @@ struct ScreenShareView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear {
-                        if geo.size.width > 100 && geo.size.height > 100 {
-                            stageViewportSize = geo.size
-                        }
-                    }
-                    .onChange(of: geo.size) { _, newVal in
-                        if newVal.width > 100 && newVal.height > 100 {
-                            stageViewportSize = newVal
-                        }
-                    }
-            }
-        )
         .clipped()
     }
 
@@ -445,41 +525,21 @@ struct ScreenShareView: View {
                     .background(Color.white.opacity(0.10), in: Circle())
             }
 
-            // Compact live telemetry pill
-            Button {
-                Haptics.shared.tap()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showStreamStats.toggle()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 6.5, height: 6.5)
-                    Text(compactStatusText)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    if stream.activeROIRect != nil {
-                        Text("超清")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color(hex: "#32d74b"), in: Capsule())
+            // Isolated 1Hz telemetry pill (never triggers parent ScreenShareView re-renders or Menu flicker!)
+            StreamLiveStatusPill(
+                stats: stream.stats,
+                status: stream.status,
+                videoSize: stream.videoSize,
+                statusDotColor: statusDotColor,
+                showStreamStats: showStreamStats,
+                accentColor: accentColor,
+                onTap: {
+                    Haptics.shared.tap()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showStreamStats.toggle()
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6.5)
-                .background(Color.white.opacity(showStreamStats ? 0.18 : 0.09), in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(
-                        showStreamStats ? accentColor.opacity(0.75) : .white.opacity(0.12),
-                        lineWidth: 0.8
-                    )
-                )
-            }
+            )
 
             Spacer(minLength: 2)
 
@@ -658,23 +718,17 @@ struct ScreenShareView: View {
                     .background(Color.white.opacity(0.11), in: Circle())
             }
 
-            Button {
-                Haptics.shared.tap()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showStreamStats.toggle()
+            LandscapeLiveFPSBadge(
+                stats: stream.stats,
+                statusDotColor: statusDotColor,
+                showStreamStats: showStreamStats,
+                onTap: {
+                    Haptics.shared.tap()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showStreamStats.toggle()
+                    }
                 }
-            } label: {
-                VStack(spacing: 2) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 7, height: 7)
-                    Text(stream.liveFPS > 0 ? "\(stream.liveFPS)" : "--")
-                        .font(.system(size: 9, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-                .frame(width: 34, height: 34)
-                .background(Color.white.opacity(showStreamStats ? 0.18 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+            )
 
             #if !targetEnvironment(macCatalyst)
             Button {
@@ -800,6 +854,13 @@ struct ScreenShareView: View {
                 }
                 Divider()
                 Button {
+                    Haptics.shared.click()
+                    client.summonMacDock(onDisplayID: stream.activeDisplayID)
+                    client.showToast("正在将 Dock 栏拉回当前屏…")
+                } label: {
+                    Label("拉回 Dock 栏到当前屏", systemImage: "dock.rectangle")
+                }
+                Button {
                     Haptics.shared.rightClick()
                     client.sendPointerClick("right")
                 } label: {
@@ -907,7 +968,7 @@ struct ScreenShareView: View {
 
     @ViewBuilder
     private func macAppIconView(_ app: MacRunningApp?, size: CGFloat) -> some View {
-        if let app, let img = decodeBase64AppIcon(app.icon) {
+        if let app, let img = AppIconCache.shared.image(for: app.icon) {
             Image(uiImage: img)
                 .resizable()
                 .scaledToFit()
@@ -919,18 +980,6 @@ struct ScreenShareView: View {
                 .foregroundStyle(.white.opacity(0.86))
                 .frame(width: size, height: size)
         }
-    }
-
-    private func decodeBase64AppIcon(_ dataURI: String?) -> UIImage? {
-        guard let raw = dataURI, !raw.isEmpty else { return nil }
-        let b64: String
-        if let comma = raw.firstIndex(of: ",") {
-            b64 = String(raw[raw.index(after: comma)...])
-        } else {
-            b64 = raw
-        }
-        guard let data = Data(base64Encoded: b64) else { return nil }
-        return UIImage(data: data)
     }
 
     private func bezelIconButton(
@@ -954,6 +1003,7 @@ struct ScreenShareView: View {
 
     private func displaySwitcherMenu(compact: Bool) -> some View {
         let physicalDisplays = stream.displays.filter { $0.isVirtual != true }
+        let showBetaVirtual = virtualDisplayBetaDefault || stream.virtualDisplayActive
         return Menu {
             Section("实体显示器") {
                 ForEach(physicalDisplays) { d in
@@ -973,21 +1023,23 @@ struct ScreenShareView: View {
                 }
             }
 
-            Section("手机专属扩展屏（实验功能）") {
-                Button {
-                    Haptics.shared.click()
-                    if stream.virtualDisplayActive {
-                        let fallbackID = physicalDisplays.first(where: { $0.isBuiltIn })?.id ?? physicalDisplays.first?.id ?? 0
-                        stream.switchDisplay(fallbackID)
-                    } else {
-                        stream.setVirtualDisplay(enabled: true, viewportSize: preferredVirtualLogicalSize())
-                    }
-                } label: {
-                    HStack {
-                        Image(systemName: "iphone.gen3")
-                        Text("手机专属虚拟屏 · BETA（满屏无黑边）")
+            if showBetaVirtual {
+                Section("实验功能") {
+                    Button {
+                        Haptics.shared.click()
                         if stream.virtualDisplayActive {
-                            Image(systemName: "checkmark")
+                            let fallbackID = physicalDisplays.first(where: { $0.isBuiltIn })?.id ?? physicalDisplays.first?.id ?? 0
+                            stream.switchDisplay(fallbackID)
+                        } else {
+                            stream.setVirtualDisplay(enabled: true, viewportSize: preferredVirtualLogicalSize(landscape: isLandscape))
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "iphone.gen3")
+                            Text("手机专属虚拟屏 · BETA")
+                            if stream.virtualDisplayActive {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
                 }
@@ -1030,24 +1082,18 @@ struct ScreenShareView: View {
         .accessibilityLabel("切换显示器")
     }
 
-    private func preferredVirtualLogicalSize(for customStage: CGSize? = nil) -> CGSize {
-        let base: CGSize
-        if let customStage, customStage.width > 120, customStage.height > 120 {
-            base = customStage
-        } else if stageViewportSize.width > 120 && stageViewportSize.height > 120 {
-            base = stageViewportSize
-        } else {
-            let bounds = UIScreen.main.bounds.size
-            base = isLandscape
-                ? CGSize(width: max(bounds.width, bounds.height) - 96, height: min(bounds.width, bounds.height))
-                : CGSize(width: min(bounds.width, bounds.height), height: max(bounds.width, bounds.height) - 140)
-        }
-        // Scale to >= 540pt short edge so macOS renders a genuine 2x Retina HiDPI virtual display
-        let minShort: CGFloat = 540
+    private func preferredVirtualLogicalSize(landscape: Bool? = nil) -> CGSize {
+        let isLand = landscape ?? isLandscape
+        let bounds = UIScreen.main.bounds.size
+        let base = isLand
+            ? CGSize(width: max(bounds.width, bounds.height) - 96, height: min(bounds.width, bounds.height))
+            : CGSize(width: min(bounds.width, bounds.height), height: max(bounds.width, bounds.height) - 130)
+        // Use 720pt minimum short edge so Chrome toolbars, extensions, and desktop websites never clip horizontally!
+        let minShort: CGFloat = 720
         let shortEdge = max(1, min(base.width, base.height))
         let factor = max(1.0, minShort / shortEdge)
-        let w = max(540, min(1600, (base.width * factor).rounded()))
-        let h = max(540, min(1600, (base.height * factor).rounded()))
+        let w = max(720, min(1600, (base.width * factor).rounded()))
+        let h = max(720, min(1600, (base.height * factor).rounded()))
         return CGSize(width: w, height: h)
     }
 
@@ -1108,24 +1154,20 @@ struct ScreenShareView: View {
 
             Button {
                 Haptics.shared.click()
+                client.summonMacDock(onDisplayID: stream.activeDisplayID)
+                client.showToast("正在将 Dock 栏拉回当前屏…")
+            } label: {
+                Label("拉回 Dock 栏到当前屏", systemImage: "dock.rectangle")
+            }
+
+            Button {
+                Haptics.shared.click()
                 stream.setPrivacyEnabled(!stream.privacyEnabled)
             } label: {
                 Label(
                     stream.privacyEnabled ? "关闭隐私黑屏" : "开启隐私黑屏",
                     systemImage: stream.privacyEnabled ? "eye.fill" : "eye.slash"
                 )
-            }
-
-            Button {
-                Haptics.shared.tap()
-                roiResamplingEnabled.toggle()
-            } label: {
-                HStack {
-                    Label("放大局部超清重采样", systemImage: "plus.magnifyingglass")
-                    if roiResamplingEnabled {
-                        Image(systemName: "checkmark")
-                    }
-                }
             }
 
             #if !targetEnvironment(macCatalyst)
@@ -1202,95 +1244,6 @@ struct ScreenShareView: View {
         .accessibilityLabel("更多投屏选项")
     }
 
-    // MARK: - Live Draggable PiP Minimap (Shown When Zoomed or ROI Resampled)
-
-    private var pipMinimapOverlay: some View {
-        let aspect = max(0.55, min(2.2, stream.displayFrame.width / max(1, stream.displayFrame.height)))
-        let mapW: CGFloat = 96
-        let mapH: CGFloat = max(46, min(86, mapW / aspect))
-        let norm = minimapNormalizedRect
-
-        return VStack(alignment: .trailing, spacing: 5) {
-            Button {
-                Haptics.shared.tap()
-                resetZoomAndROI()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .font(.system(size: 9, weight: .bold))
-                    Text(String(format: "%.1f×", effectiveZoomScale))
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                    if stream.activeROIRect != nil {
-                        Text("ROI")
-                            .font(.system(size: 8.5, weight: .heavy))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color(hex: "#32d74b"), in: Capsule())
-                    }
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color(hex: "#10131e").opacity(0.9), in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.7))
-            }
-
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(hex: "#0d1018").opacity(0.86))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(.white.opacity(0.24), lineWidth: 1)
-                    )
-
-                // Subtle grid lines suggesting full desktop bounds
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill((stream.activeROIRect != nil ? Color(hex: "#32d74b") : accentColor).opacity(0.26))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(
-                                stream.activeROIRect != nil ? Color(hex: "#32d74b") : .white,
-                                lineWidth: 1.4
-                            )
-                    )
-                    .frame(
-                        width: max(12, min(mapW, norm.width * mapW)),
-                        height: max(10, min(mapH, norm.height * mapH))
-                    )
-                    .offset(
-                        x: max(0, min(mapW - max(12, norm.width * mapW), norm.origin.x * mapW)),
-                        y: max(0, min(mapH - max(10, norm.height * mapH), norm.origin.y * mapH))
-                    )
-            }
-            .frame(width: mapW, height: mapH)
-            .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let cx = max(0.0, min(1.0, value.location.x / mapW))
-                        let cy = max(0.0, min(1.0, value.location.y / mapH))
-                        if stream.virtualDisplayActive {
-                statRow("虚拟扩展屏", "已启用 BETA（断开即销毁，零残留幽灵屏）")
-            }
-            if let roi = stream.activeROIRect {
-                            // Shift ROI window smoothly to drag target
-                            let nx = max(0.0, min(1.0 - roi.width, cx - roi.width * 0.5))
-                            let ny = max(0.0, min(1.0 - roi.height, cy - roi.height * 0.5))
-                            scheduleROISync(
-                                scale: 1.0 / max(0.14, max(roi.width, roi.height)),
-                                normRect: CGRect(x: nx, y: ny, width: roi.width, height: roi.height),
-                                delayMs: 80
-                            )
-                        } else {
-                            minimapPanCenter = CGPoint(x: cx, y: cy)
-                            minimapPanTick += 1
-                        }
-                    }
-            )
-        }
-    }
-
     private func startAppPolling() {
         appPollTask?.cancel()
         appPollTask = Task {
@@ -1300,51 +1253,6 @@ struct ScreenShareView: View {
                 guard !Task.isCancelled else { break }
                 await client.fetchRunningApps()
             }
-        }
-    }
-
-    private func resetZoomAndROI() {
-        roiDebounceTask?.cancel()
-        roiDebounceTask = nil
-        if stream.activeROIRect != nil {
-            stream.setROI(normalizedRect: nil)
-        }
-        resetZoomTick += 1
-        zoomScale = 1.0
-        viewportNormRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-    }
-
-    private func scheduleROISync(scale: CGFloat, normRect: CGRect, delayMs: Int = 240) {
-        roiDebounceTask?.cancel()
-        roiDebounceTask = nil
-        guard roiResamplingEnabled else { return }
-
-        if scale < 1.15 && stream.activeROIRect == nil {
-            return
-        }
-        if scale < 1.12 && stream.activeROIRect != nil {
-            stream.setROI(normalizedRect: nil)
-            return
-        }
-        guard scale >= 1.35 || stream.activeROIRect != nil else { return }
-
-        // Map viewport rect relative to full Mac display (handles zooming further inside an existing ROI!)
-        let targetRect: CGRect
-        if let curROI = stream.activeROIRect, scale > 1.15 {
-            targetRect = CGRect(
-                x: curROI.origin.x + normRect.origin.x * curROI.width,
-                y: curROI.origin.y + normRect.origin.y * curROI.height,
-                width: normRect.width * curROI.width,
-                height: normRect.height * curROI.height
-            )
-        } else {
-            targetRect = normRect
-        }
-
-        roiDebounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(delayMs))
-            guard !Task.isCancelled, roiResamplingEnabled else { return }
-            stream.setROI(normalizedRect: targetRect)
         }
     }
 
@@ -1452,20 +1360,16 @@ struct ScreenShareView: View {
 
             VStack(spacing: 5) {
                 statRow("视频编码", "\(stream.codecLabel) 硬件编解码 (Apple Media Engine)")
-                statRow("实时帧率", "\(stream.liveFPS) fps / 目标 \(stream.quality.fps) fps")
+                StreamLiveMetricRows(stats: stream.stats, targetFPS: stream.quality.fps, maxMbps: maxMbps)
                 statRow("视频分辨率", "\(vw) × \(vh)（逻辑屏 \(dw) × \(dh)）")
-                statRow("实时码率", String(format: "%.2f Mbps（上限 %.1f Mbps）", stream.liveMbps, maxMbps))
                 statRow("音频投屏", stream.audioEnabled ? "48kHz AAC 手机发声 · 音画同步（Mac 已静音）" : "未开启（Mac 扬声器发声）")
                 statRow("连接通道", transportInspectorText)
-            if stream.virtualDisplayActive {
-                statRow("虚拟扩展屏", "已启用 BETA（断开即销毁，零残留幽灵屏）")
-            }
-            if let roi = stream.activeROIRect {
-                statRow("局部超清", String(format: "已启用 (%.0f%% × %.0f%% 原始像素重采样)", roi.width * 100, roi.height * 100))
-            }
-            if stream.privacyEnabled {
-                statRow("隐私黑屏", "已开启（Mac 实体屏已黑屏，断开自动锁屏）")
-            }
+                if stream.virtualDisplayActive {
+                    statRow("虚拟扩展屏", "已启用 BETA（720pt HiDPI，退出自动还原窗口）")
+                }
+                if stream.privacyEnabled {
+                    statRow("隐私黑屏", "已开启（Mac 实体屏已黑屏，断开自动锁屏）")
+                }
                 if client.clamshellKeepaliveActive {
                     statRow("合盖保活", "5900 零画面共享保活中（防合盖息屏重锁）")
                 }
@@ -1899,38 +1803,6 @@ struct ScreenShareView: View {
         }
     }
 
-    /// Ultra-compact pill text that NEVER truncates even in Portrait!
-    /// Tap the pill to view full codec / bitrate / resolution / audio diagnostics.
-    private var compactStatusText: String {
-        switch stream.status {
-        case .streaming:
-            let w = Int(stream.videoSize.width)
-            let h = Int(stream.videoSize.height)
-            let resTag: String
-            if w >= 3400 || h >= 2000 {
-                resTag = "4K"
-            } else if w >= 2800 || h >= 1700 {
-                resTag = "3K"
-            } else if w >= 2200 || h >= 1350 {
-                resTag = "2K"
-            } else if w >= 1600 || h >= 1000 {
-                resTag = "1080p"
-            } else {
-                resTag = "720p"
-            }
-            if stream.liveFPS > 0 {
-                return "\(stream.liveFPS)fps · \(resTag)"
-            }
-            return resTag
-        case .connecting: return "连接中"
-        case .reconnecting: return "重连中"
-        case .permissionDenied: return "需权限"
-        case .screenLocked: return "已锁屏"
-        case .error: return "连接失败"
-        case .idle: return "准备中"
-        }
-    }
-
     private var activeStreamDisplay: StreamDisplayInfo? {
         stream.displays.first(where: { $0.id == stream.activeDisplayID }) ?? stream.displays.first
     }
@@ -2020,11 +1892,7 @@ struct ScreenVideoCanvas: UIViewRepresentable {
     var macPointerCaptureEnabled: Bool
     var accent: UIColor
     var resetZoomTick: Int
-    var minimapPanTick: Int
-    var minimapPanCenter: CGPoint
-    var onViewportChanged: (CGFloat, CGRect) -> Void
-    var onViewportGestureEnded: (CGFloat, CGRect) -> Void
-    var onClearROI: () -> Void
+    var onZoomChanged: (CGFloat) -> Void
     var onExitScreenShare: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -2064,21 +1932,18 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             context.coordinator.lastResetTick = resetZoomTick
             uiView.resetZoomAnimated()
         }
-        if context.coordinator.lastMinimapPanTick != minimapPanTick {
-            context.coordinator.lastMinimapPanTick = minimapPanTick
-            uiView.panToNormalizedCenter(minimapPanCenter)
-        }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
         var parent: ScreenVideoCanvas
         weak var container: ScreenZoomContainerView?
         var lastResetTick: Int = 0
-        var lastMinimapPanTick: Int = 0
-        private var pinchTriggeredROIClear: Bool = false
+        private var lastReportedZoomScale: CGFloat = 1.0
 
         private var lastDirectDragSendTime: TimeInterval = 0
+        private var directDragOrigin: CGPoint = .zero
         private var directDragging: Bool = false
+        private var directDragStartedOnMac: Bool = false
 
         private var pinchStartScale: CGFloat = 1.0
         private var pinchAnchorInVideo: CGPoint = .zero
@@ -2109,48 +1974,19 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             container?.centerVideoInScrollView()
             container?.updateGestureEnablement(controlMode: parent.controlMode)
-            notifyViewportChanged()
+            reportZoomScaleIfChanged(scrollView.zoomScale)
         }
 
-        func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            if scrollView.zoomScale > 1.01 {
-                notifyViewportChanged()
-            }
-        }
-
-        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-            if !decelerate {
-                notifyViewportEnded()
-            }
-        }
-
-        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-            notifyViewportEnded()
-        }
-
-        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
-            notifyViewportEnded()
-        }
-
-        private func notifyViewportChanged() {
-            guard let container else { return }
-            let scale = container.scrollView.zoomScale
-            let norm = container.normalizedVisibleRect()
+        private func reportZoomScaleIfChanged(_ scale: CGFloat) {
+            let crossedResetThreshold = (scale > 1.08) != (lastReportedZoomScale > 1.08)
+            guard crossedResetThreshold || abs(scale - lastReportedZoomScale) >= 0.06 else { return }
+            lastReportedZoomScale = scale
             DispatchQueue.main.async { [weak self] in
-                self?.parent.onViewportChanged(scale, norm)
+                self?.parent.onZoomChanged(scale)
             }
         }
 
-        private func notifyViewportEnded() {
-            guard let container else { return }
-            let scale = container.scrollView.zoomScale
-            let norm = container.normalizedVisibleRect()
-            DispatchQueue.main.async { [weak self] in
-                self?.parent.onViewportGestureEnded(scale, norm)
-            }
-        }
-
-        // MARK: Coordinate Mapping (Video View -> Mac Quartz Point, ROI-Aware!)
+        // MARK: Coordinate Mapping (Video View -> Mac Quartz Point)
 
         func macPoint(fromVideoPoint pt: CGPoint) -> CGPoint? {
             guard let container else { return nil }
@@ -2158,7 +1994,7 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             guard bounds.width > 1, bounds.height > 1 else { return nil }
             let u = max(0.0, min(1.0, pt.x / bounds.width))
             let v = max(0.0, min(1.0, pt.y / bounds.height))
-            let df = parent.stream.activeROIDisplayFrame ?? parent.stream.displayFrame
+            let df = parent.stream.displayFrame
             let mx = df.origin.x + u * df.size.width
             let my = df.origin.y + v * df.size.height
             return CGPoint(x: mx, y: my)
@@ -2285,18 +2121,32 @@ struct ScreenVideoCanvas: UIViewRepresentable {
 
             switch g.state {
             case .began:
-                guard let mapped = macPoint(from: g) else { return }
+                guard g.numberOfTouches == 1, let container else { return }
+                directDragOrigin = g.location(in: container)
                 directDragging = true
+                directDragStartedOnMac = false
                 lastDirectDragSendTime = now
-                Haptics.shared.tick()
-                parent.client.sendPointerAbs(x: mapped.mac.x, y: mapped.mac.y, action: "drag-start")
             case .changed:
-                guard directDragging, now - lastDirectDragSendTime >= 0.008, let mapped = macPoint(from: g) else { return }
+                guard directDragging, g.numberOfTouches == 1, let container else { return }
+                if !directDragStartedOnMac {
+                    let cur = g.location(in: container)
+                    // Require >8pt deliberate single-finger drag before mouse-down so 2-finger landing never drags Mac!
+                    guard hypot(cur.x - directDragOrigin.x, cur.y - directDragOrigin.y) >= 8.0 else { return }
+                    guard let startMapped = macPoint(fromVideoPoint: container.convert(directDragOrigin, to: container.videoView)) else { return }
+                    directDragStartedOnMac = true
+                    lastDirectDragSendTime = now
+                    Haptics.shared.tick()
+                    parent.client.sendPointerAbs(x: startMapped.x, y: startMapped.y, action: "drag-start")
+                }
+                guard now - lastDirectDragSendTime >= 0.008, let mapped = macPoint(from: g) else { return }
                 lastDirectDragSendTime = now
                 parent.client.sendPointerAbs(x: mapped.mac.x, y: mapped.mac.y, action: "move")
             case .ended, .cancelled, .failed:
                 guard directDragging else { return }
+                let hadStarted = directDragStartedOnMac
                 directDragging = false
+                directDragStartedOnMac = false
+                guard hadStarted else { return }
                 if let mapped = macPoint(from: g) {
                     parent.client.sendPointerAbs(x: mapped.mac.x, y: mapped.mac.y, action: "drag-end")
                 } else {
@@ -2307,7 +2157,20 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             }
         }
 
+        func cancelCompetingOneFingerGesturesForTwoFinger() {
+            if directDragging {
+                let hadStarted = directDragStartedOnMac
+                directDragging = false
+                directDragStartedOnMac = false
+                if hadStarted {
+                    parent.client.sendPointerDragEnd()
+                }
+            }
+            container?.cancelOneFingerPanForTwoFinger()
+        }
+
         func handleTwoFingerScrollBegan(midpointInContainer: CGPoint) {
+            cancelCompetingOneFingerGesturesForTwoFinger()
             guard parent.controlMode == .directTouch, let container else { return }
             let ptInVideo = container.convert(midpointInContainer, to: container.videoView)
             if let mac = macPoint(fromVideoPoint: ptInVideo) {
@@ -2316,11 +2179,11 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         }
 
         func handleTwoFingerPinchBegan(midpointInContainer: CGPoint) {
+            cancelCompetingOneFingerGesturesForTwoFinger()
             guard let container else { return }
             let sv = container.scrollView
             pinchStartScale = sv.zoomScale
             pinchStartOffset = sv.contentOffset
-            pinchTriggeredROIClear = false
             let ptInVideo = container.convert(midpointInContainer, to: container.videoView)
             pinchAnchorInVideo = ptInVideo
         }
@@ -2328,16 +2191,6 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         func handleTwoFingerPinchChanged(scaleFactor: CGFloat, midpointInContainer: CGPoint) {
             guard let container else { return }
             let sv = container.scrollView
-            // Pinching inward while ROI High-DPI mode is active cleanly exits back to 1x full display!
-            if parent.stream.activeROIRect != nil && pinchStartScale <= 1.05 && scaleFactor < 0.84 {
-                if !pinchTriggeredROIClear {
-                    pinchTriggeredROIClear = true
-                    DispatchQueue.main.async { [weak self] in
-                        self?.parent.onClearROI()
-                    }
-                }
-                return
-            }
             let nextScale = max(sv.minimumZoomScale, min(sv.maximumZoomScale, pinchStartScale * scaleFactor))
             sv.zoomScale = nextScale
             container.centerVideoInScrollView()
@@ -2351,15 +2204,15 @@ struct ScreenVideoCanvas: UIViewRepresentable {
                     x: max(-sv.contentInset.left, min(maxOffX - sv.contentInset.right, targetX)),
                     y: max(-sv.contentInset.top, min(maxOffY - sv.contentInset.bottom, targetY))
                 )
+            } else {
+                sv.contentOffset = CGPoint(x: -sv.contentInset.left, y: -sv.contentInset.top)
             }
-            notifyViewportChanged()
+            reportZoomScaleIfChanged(nextScale)
         }
 
         func handleTwoFingerPinchEnded() {
-            if !pinchTriggeredROIClear {
-                notifyViewportEnded()
-            }
-            pinchTriggeredROIClear = false
+            guard let container else { return }
+            reportZoomScaleIfChanged(container.scrollView.zoomScale)
         }
 
         @objc func handleThreeFingerPan(_ g: UIPanGestureRecognizer) {
@@ -2437,12 +2290,13 @@ struct ScreenVideoCanvas: UIViewRepresentable {
                 return true
             }
             #endif
-            // Allow RawScreenTrackpadGestureRecognizer and ScreenTwoFingerGestureRecognizer to coexist
-            // during the first milliseconds of a two-finger touchdown so landing fingers slightly apart
-            // never blocks Mac two-finger scrolling!
-            if (gestureRecognizer is RawScreenTrackpadGestureRecognizer && otherGestureRecognizer is ScreenTwoFingerGestureRecognizer)
-                || (gestureRecognizer is ScreenTwoFingerGestureRecognizer && otherGestureRecognizer is RawScreenTrackpadGestureRecognizer) {
-                return true
+            // Allow ScreenTwoFingerGestureRecognizer to coexist with ALL 1-finger pan/trackpad/scrollView
+            // recognizers during initial touchdown so two fingers landing slightly apart NEVER get blocked!
+            if gestureRecognizer is ScreenTwoFingerGestureRecognizer || otherGestureRecognizer is ScreenTwoFingerGestureRecognizer {
+                let other = (gestureRecognizer is ScreenTwoFingerGestureRecognizer) ? otherGestureRecognizer : gestureRecognizer
+                if other is RawScreenTrackpadGestureRecognizer || other is UIPanGestureRecognizer {
+                    return true
+                }
             }
             return false
         }
@@ -2964,7 +2818,21 @@ final class ScreenZoomContainerView: UIView {
         threeFingerPanGR = threePan
 
         tap.require(toFail: lp)
+        tap.require(toFail: twoTap)
+        tap.require(toFail: onePan)
         #endif
+    }
+
+    func cancelOneFingerPanForTwoFinger() {
+        if let onePan = oneFingerPanGR, onePan.state == .began || onePan.state == .changed {
+            onePan.isEnabled = false
+            onePan.isEnabled = true
+        }
+        let svPan = scrollView.panGestureRecognizer
+        if svPan.state == .began || svPan.state == .changed {
+            svPan.isEnabled = false
+            svPan.isEnabled = true
+        }
     }
 
     func updateVideoAspect(videoSize: CGSize) {
@@ -3002,49 +2870,20 @@ final class ScreenZoomContainerView: UIView {
     }
 
     func resetZoomAnimated() {
-        scrollView.setZoomScale(1.0, animated: false)
+        scrollView.setZoomScale(1.0, animated: true)
         centerVideoInScrollView()
-    }
-
-    func normalizedVisibleRect() -> CGRect {
-        let vb = videoView.bounds
-        guard vb.width > 1, vb.height > 1 else {
-            return CGRect(x: 0, y: 0, width: 1, height: 1)
-        }
-        let visibleInVideo = scrollView.convert(scrollView.bounds, to: videoView)
-        let clipped = visibleInVideo.intersection(vb)
-        guard !clipped.isNull, clipped.width > 0.5, clipped.height > 0.5 else {
-            return CGRect(x: 0, y: 0, width: 1, height: 1)
-        }
-        let x = max(0.0, min(1.0, clipped.origin.x / vb.width))
-        let y = max(0.0, min(1.0, clipped.origin.y / vb.height))
-        let w = max(0.05, min(1.0 - x, clipped.size.width / vb.width))
-        let h = max(0.05, min(1.0 - y, clipped.size.height / vb.height))
-        return CGRect(x: x, y: y, width: w, height: h)
-    }
-
-    func panToNormalizedCenter(_ normCenter: CGPoint) {
-        let cs = scrollView.contentSize
-        let sb = scrollView.bounds.size
-        guard cs.width > 1, cs.height > 1, scrollView.zoomScale > 1.02 else { return }
-        let targetX = normCenter.x * cs.width - sb.width * 0.5
-        let targetY = normCenter.y * cs.height - sb.height * 0.5
-        let minX = -scrollView.contentInset.left
-        let minY = -scrollView.contentInset.top
-        let maxX = max(minX, cs.width - sb.width + scrollView.contentInset.right)
-        let maxY = max(minY, cs.height - sb.height + scrollView.contentInset.bottom)
-        scrollView.contentOffset = CGPoint(
-            x: max(minX, min(maxX, targetX)),
-            y: max(minY, min(maxY, targetY))
-        )
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         scrollView.frame = bounds
         if bounds.size != lastLayoutSize {
+            let orientationFlipped = lastLayoutSize.width > 1 && lastLayoutSize.height > 1
+                && ((bounds.width > bounds.height) != (lastLayoutSize.width > lastLayoutSize.height))
+            let hugeResize = abs(bounds.width - lastLayoutSize.width) > 80 || abs(bounds.height - lastLayoutSize.height) > 80
             lastLayoutSize = bounds.size
-            layoutVideoBaseFrame(resetZoom: true)
+            // Never unexpectedly snap user's zoom back to 1.0x when toggling a small bar/toast!
+            layoutVideoBaseFrame(resetZoom: orientationFlipped || hugeResize || scrollView.zoomScale <= 1.02)
         }
     }
 
@@ -3072,6 +2911,9 @@ final class ScreenZoomContainerView: UIView {
             scrollView.zoomScale = prevScale
         }
         centerVideoInScrollView()
+        if resetZoom {
+            scrollView.contentOffset = CGPoint(x: -scrollView.contentInset.left, y: -scrollView.contentInset.top)
+        }
     }
 
     func centerVideoInScrollView() {
@@ -3248,6 +3090,7 @@ final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
     private var originMid: CGPoint = .zero
     private var lastMid: CGPoint = .zero
     private var originDist: CGFloat = 0
+    private var pinchBaseDist: CGFloat = 1
     private var didEmitScroll: Bool = false
 
     override func reset() {
@@ -3256,6 +3099,7 @@ final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
         trackedTouches.removeAll()
         didEmitScroll = false
         originDist = 0
+        pinchBaseDist = 1
     }
 
     private func activePair(from event: UIEvent) -> [UITouch]? {
@@ -3317,6 +3161,7 @@ final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
             // otherwise commit immediately to buttery 120Hz Mac scrolling!
             if distDelta >= 22.0 && distDelta > totalPan * 1.15 {
                 mode = .pinch
+                pinchBaseDist = max(1.0, m.dist)
                 state = .began
                 onPinchBegan?(m.mid)
             } else if totalPan >= 5.5 {
@@ -3345,7 +3190,7 @@ final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
             }
             state = .changed
         case .pinch:
-            let scale = m.dist / max(1.0, originDist)
+            let scale = m.dist / max(1.0, pinchBaseDist)
             onPinchChanged?(scale, m.mid)
             state = .changed
         case .undecided:

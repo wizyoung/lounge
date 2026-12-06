@@ -102,12 +102,13 @@ private final class VirtualDisplayController {
         lock.withLock { displayObj != nil && currentDisplayID != 0 }
     }
 
-    /// Normalizes a phone viewport size to a macOS desktop-GUI-usable HiDPI logical resolution
-    /// (minimum short edge 540pt so macOS menu bar & apps render cleanly and CGCompleteDisplayConfiguration succeeds).
+    /// Normalizes a phone viewport size to a macOS desktop-GUI-usable HiDPI logical resolution.
+    /// Uses a 720pt minimum short edge so Chrome toolbars, extensions, and desktop websites
+    /// never clip horizontally on portrait virtual displays while keeping 2x Retina HiDPI!
     static func normalizedLogicalSize(width rawW: Int, height rawH: Int) -> (UInt32, UInt32) {
         let wIn = Double(max(320, min(2560, rawW)))
         let hIn = Double(max(320, min(2560, rawH)))
-        let minShort = 540.0
+        let minShort = 720.0
         let maxLong = 1600.0
         var w = wIn
         var h = hIn
@@ -123,8 +124,8 @@ private final class VirtualDisplayController {
             w *= factor
             h *= factor
         }
-        let finalW = UInt32(max(540, (Int(w.rounded()) / 2) * 2))
-        let finalH = UInt32(max(540, (Int(h.rounded()) / 2) * 2))
+        let finalW = UInt32(max(720, (Int(w.rounded()) / 2) * 2))
+        let finalH = UInt32(max(720, (Int(h.rounded()) / 2) * 2))
         return (finalW, finalH)
     }
 
@@ -656,10 +657,6 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private var stream: SCStream?
     private var activeTargetDisplay: SCDisplay?
-    private var activeSCConfig: SCStreamConfiguration?
-    private var activeSourceRect: CGRect?
-    private var roiUpdateInFlight: Bool = false
-    private var pendingROI: (normX: Double, normY: Double, normW: Double, normH: Double, epoch: Int)?
     private var compressionSession: VTCompressionSession?
     private var audioEncoder: AudioAACEncoder?
     private let privacyCurtain = PrivacyCurtain()
@@ -855,92 +852,6 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Live zoom ROI High-DPI resampling via SCStreamConfiguration.sourceRect.
-    /// Keeps encoder output width/height constant so VTCompressionSession never rebuilds (zero black flash).
-    func setROI(normX: Double, normY: Double, normW: Double, normH: Double, epoch: Int) {
-        let shouldStart: Bool = stateLock.withLock {
-            pendingROI = (normX, normY, normW, normH, epoch)
-            if roiUpdateInFlight {
-                return false
-            }
-            roiUpdateInFlight = true
-            return true
-        }
-        guard shouldStart else { return }
-        Task { [weak self] in
-            await self?.drainPendingROIUpdates()
-        }
-    }
-
-    private func drainPendingROIUpdates() async {
-        while true {
-            let next: (normX: Double, normY: Double, normW: Double, normH: Double, epoch: Int)? = stateLock.withLock {
-                if let p = pendingROI {
-                    pendingROI = nil
-                    return p
-                }
-                roiUpdateInFlight = false
-                return nil
-            }
-            guard let req = next else { return }
-
-            let (scStream, targetDisplay, cfg, audioOnly): (SCStream?, SCDisplay?, SCStreamConfiguration?, Bool) = stateLock.withLock {
-                (stream, activeTargetDisplay, activeSCConfig, currentParams.audioOnly)
-            }
-            guard !audioOnly, let scStream, let targetDisplay, let cfg else { continue }
-
-            let dispFrame = targetDisplay.frame
-            let dispW = max(1.0, Double(dispFrame.size.width))
-            let dispH = max(1.0, Double(dispFrame.size.height))
-
-            if req.normW <= 0.01 || req.normH <= 0.01 || (req.normW >= 0.96 && req.normH >= 0.96) {
-                cfg.sourceRect = .zero
-                if (try? await scStream.updateConfiguration(cfg)) != nil {
-                    stateLock.withLock { activeSourceRect = nil }
-                    requestKeyframe()
-                    sendJSON([
-                        "type": "roi",
-                        "active": false,
-                        "epoch": req.epoch,
-                    ])
-                }
-                continue
-            }
-
-            // Preserve display aspect ratio so scalesToFit fills 100% of encoder output with zero letterboxing
-            let frac = max(0.14, min(0.95, max(req.normW, req.normH)))
-            let cx = max(0.0, min(1.0, req.normX + req.normW * 0.5))
-            let cy = max(0.0, min(1.0, req.normY + req.normH * 0.5))
-            let nx = max(0.0, min(1.0 - frac, cx - frac * 0.5))
-            let ny = max(0.0, min(1.0 - frac, cy - frac * 0.5))
-
-            let w = min(dispW, max(64.0, (frac * dispW).rounded()))
-            let h = min(dispH, max(64.0, (frac * dispH).rounded()))
-            let x = max(0.0, min(dispW - w, (nx * dispW).rounded()))
-            let y = max(0.0, min(dispH - h, (ny * dispH).rounded()))
-            let localRect = CGRect(x: x, y: y, width: w, height: h)
-
-            cfg.sourceRect = localRect
-            if (try? await scStream.updateConfiguration(cfg)) != nil {
-                stateLock.withLock { activeSourceRect = localRect }
-                requestKeyframe()
-                sendJSON([
-                    "type": "roi",
-                    "active": true,
-                    "epoch": req.epoch,
-                    "x": Double(dispFrame.origin.x) + x,
-                    "y": Double(dispFrame.origin.y) + y,
-                    "w": w,
-                    "h": h,
-                    "normX": x / dispW,
-                    "normY": y / dispH,
-                    "normW": w / dispW,
-                    "normH": h / dispH,
-                ])
-            }
-        }
-    }
-
     func stop() {
         Task {
             self.privacyCurtain.teardownSafely(lockIfActive: true)
@@ -973,9 +884,6 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         activeTargetDisplay = nil
         let session: VTCompressionSession? = stateLock.withLock {
-            activeSCConfig = nil
-            activeSourceRect = nil
-            pendingROI = nil
             let s = compressionSession
             compressionSession = nil
             lastPixelBuffer = nil
@@ -1077,9 +985,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 targetW = nativeW
                 targetH = nativeH
-                if targetW > params.maxWidth {
-                    let scale = Double(params.maxWidth) / Double(targetW)
-                    targetW = params.maxWidth
+                let longEdge = max(targetW, targetH)
+                if longEdge > params.maxWidth {
+                    let scale = Double(params.maxWidth) / Double(longEdge)
+                    targetW = Int((Double(nativeW) * scale).rounded())
                     targetH = Int((Double(nativeH) * scale).rounded())
                 }
                 targetW = max(320, (targetW / 2) * 2)
@@ -1168,11 +1077,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
             }
             try await scStream.startCapture()
-            stateLock.withLock {
-                self.stream = scStream
-                self.activeSCConfig = config
-                self.activeSourceRect = nil
-            }
+            self.stream = scStream
 
             if params.privacy {
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -1672,13 +1577,6 @@ DispatchQueue.global(qos: .userInteractive).async {
                 initialParams.privacy = enabled
                 streamer.setPrivacyEnabled(enabled)
             }
-        case "roi":
-            let nx = (obj["x"] as? NSNumber)?.doubleValue ?? 0
-            let ny = (obj["y"] as? NSNumber)?.doubleValue ?? 0
-            let nw = (obj["w"] as? NSNumber)?.doubleValue ?? 0
-            let nh = (obj["h"] as? NSNumber)?.doubleValue ?? 0
-            let epoch = (obj["epoch"] as? NSNumber)?.intValue ?? 0
-            streamer.setROI(normX: nx, normY: ny, normW: nw, normH: nh, epoch: epoch)
         case "config":
             var next = initialParams
             if let d = obj["displayId"] as? NSNumber { next.displayID = d.uint32Value }

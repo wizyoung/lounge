@@ -552,6 +552,9 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				})
 				_ = cmd.Wait()
 				timer.Stop()
+				// Wait briefly for macOS WindowServer to finish virtual display removal before restoring window frames.
+				time.Sleep(260 * time.Millisecond)
+				restoreMovedVirtualWindows()
 			}()
 		})
 	}
@@ -916,26 +919,21 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			var req struct {
-				Cmd       string  `json:"cmd"`
-				DisplayID int     `json:"displayId"`
-				MaxWidth  int     `json:"maxWidth"`
-				FPS       int     `json:"fps"`
-				Bitrate   int     `json:"bitrate"`
-				Enabled   bool    `json:"enabled"`
-				MuteMac   *bool   `json:"muteMac"`
-				Audio     *bool   `json:"audio"`
-				Privacy       *bool   `json:"privacy"`
-				Virtual       *bool   `json:"virtual"`
-				VirtualWidth  int     `json:"virtualWidth"`
-				VirtualHeight int     `json:"virtualHeight"`
-				VirtualScale  int     `json:"virtualScale"`
-				Pts           uint64  `json:"pts"`
-				At        int64   `json:"at"`
-				X         float64 `json:"x"`
-				Y         float64 `json:"y"`
-				W         float64 `json:"w"`
-				H         float64 `json:"h"`
-				Epoch     int     `json:"epoch"`
+				Cmd           string `json:"cmd"`
+				DisplayID     int    `json:"displayId"`
+				MaxWidth      int    `json:"maxWidth"`
+				FPS           int    `json:"fps"`
+				Bitrate       int    `json:"bitrate"`
+				Enabled       bool   `json:"enabled"`
+				MuteMac       *bool  `json:"muteMac"`
+				Audio         *bool  `json:"audio"`
+				Privacy       *bool  `json:"privacy"`
+				Virtual       *bool  `json:"virtual"`
+				VirtualWidth  int    `json:"virtualWidth"`
+				VirtualHeight int    `json:"virtualHeight"`
+				VirtualScale  int    `json:"virtualScale"`
+				Pts           uint64 `json:"pts"`
+				At            int64  `json:"at"`
 			}
 			if err := json.Unmarshal(data, &req); err != nil {
 				continue
@@ -951,16 +949,6 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				clean, _ := json.Marshal(map[string]any{
 					"cmd":     "privacy",
 					"enabled": req.Enabled,
-				})
-				sendHelperCmd(clean)
-			case "roi":
-				clean, _ := json.Marshal(map[string]any{
-					"cmd":   "roi",
-					"x":     req.X,
-					"y":     req.Y,
-					"w":     req.W,
-					"h":     req.H,
-					"epoch": req.Epoch,
 				})
 				sendHelperCmd(clean)
 			case "audio":
@@ -1005,6 +993,12 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				}
 				if req.Virtual != nil {
 					m["virtual"] = *req.Virtual
+					if !*req.Virtual {
+						go func() {
+							time.Sleep(420 * time.Millisecond)
+							restoreMovedVirtualWindows()
+						}()
+					}
 				}
 				if req.VirtualWidth > 0 {
 					m["virtualWidth"] = clampInt(req.VirtualWidth, 320, 2560)

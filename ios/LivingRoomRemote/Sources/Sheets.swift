@@ -205,7 +205,6 @@ struct ConnectionSheet: View {
     @EnvironmentObject var client: RemoteClient
     @Environment(\.dismiss) private var dismiss
 
-    @AppStorage("lr.screenShareROIEnabled") private var roiResamplingEnabled: Bool = false
     @AppStorage("lr.screenShareVirtualDisplayBeta") private var virtualDisplayBetaEnabled: Bool = false
 
     @State private var editingProfileID: String? = nil
@@ -1051,32 +1050,7 @@ struct ConnectionSheet: View {
 
                     Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 56)
 
-                    // 2) Zoom ROI High-DPI Resampling Option
-                    HStack(spacing: 12) {
-                        Image(systemName: "plus.magnifyingglass")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color(hex: "#5e9eff"))
-                            .frame(width: 30, height: 30)
-                            .background(Color(hex: "#5e9eff").opacity(0.14), in: Circle())
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("放大局部超清重采样")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.white)
-                            Text("投屏放大停手后，自动以 Retina 原画重采样局部细节")
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.48))
-                        }
-                        Spacer(minLength: 4)
-                        Toggle("", isOn: $roiResamplingEnabled)
-                            .labelsHidden()
-                            .tint(Color(hex: "#5e9eff"))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-
-                    Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 56)
-
-                    // 3) Dynamic Virtual Display (Beta)
+                    // 2) Dynamic Virtual Display (Beta)
                     HStack(spacing: 12) {
                         Image(systemName: "rectangle.portrait.on.rectangle.portrait.angled")
                             .font(.system(size: 14, weight: .semibold))

@@ -630,3 +630,9 @@ func TestPointerDisplayLockClamping(t *testing.T) {
 		t.Fatalf("expected downward swipe clamped strictly inside TV display, got %+v", clampedDown)
 	}
 }
+
+func TestPointerSummonDockIsFastCommand(t *testing.T) {
+	if !isFastCommand("pointer-summon-dock") {
+		t.Fatalf("expected pointer-summon-dock to be dispatched as a fast command")
+	}
+}
