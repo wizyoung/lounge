@@ -302,6 +302,9 @@ final class RemoteClient: ObservableObject {
     private var clamshellKeepalive: RFBKeepaliveSession?
     private var clamshellKeepaliveAttachedAt: TimeInterval = 0
     private var clamshellBackgroundReleaseTask: Task<Void, Never>?
+    #if !targetEnvironment(macCatalyst)
+    private var backgroundKeepaliveTaskID: UIBackgroundTaskIdentifier = .invalid
+    #endif
     private var routeCooldownUntil: [String: TimeInterval] = [:]
     private let routeCooldownSec: TimeInterval = 30.0
     private var lastCooldownReset: TimeInterval = 0
@@ -457,6 +460,9 @@ final class RemoteClient: ObservableObject {
     }
 
     func handleForegroundResume() {
+        #if !targetEnvironment(macCatalyst)
+        endBackgroundKeepaliveTask()
+        #endif
         clamshellBackgroundReleaseTask?.cancel()
         clamshellBackgroundReleaseTask = nil
         #if !targetEnvironment(macCatalyst)
@@ -476,10 +482,13 @@ final class RemoteClient: ObservableObject {
         }
     }
 
-    /// Gracefully releases the zero-traffic 5900 Clamshell keepalive 30s after backgrounding,
-    /// so quick app switches (e.g. replying to a message) don't re-lock Mac while putting the
-    /// phone away safely hands Mac back to DarkWake + Lock Screen.
+    /// Requests an Apple-sanctioned ~25-30s UIBackgroundTask grace window so quick app switches
+    /// (e.g., swiping out to reply to a message and returning) keep WebSocket, AWDL, and Virtual Display
+    /// 100% alive with instant 0ms resume — while still cleanly releasing resources once expired.
     func handleBackgroundTransition() {
+        #if !targetEnvironment(macCatalyst)
+        beginBackgroundKeepaliveTask()
+        #endif
         guard clamshellKeepalive != nil else { return }
         clamshellBackgroundReleaseTask?.cancel()
         clamshellBackgroundReleaseTask = Task { [weak self] in
@@ -488,6 +497,24 @@ final class RemoteClient: ObservableObject {
             self.releaseClamshellKeepalive()
         }
     }
+
+    #if !targetEnvironment(macCatalyst)
+    private func beginBackgroundKeepaliveTask() {
+        guard backgroundKeepaliveTaskID == .invalid else { return }
+        backgroundKeepaliveTaskID = UIApplication.shared.beginBackgroundTask(withName: "LoungeSessionKeepalive") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundKeepaliveTask()
+            }
+        }
+    }
+
+    private func endBackgroundKeepaliveTask() {
+        guard backgroundKeepaliveTaskID != .invalid else { return }
+        let id = backgroundKeepaliveTaskID
+        backgroundKeepaliveTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+    #endif
 
     func attachClamshellKeepalive(_ session: RFBKeepaliveSession) {
         clamshellBackgroundReleaseTask?.cancel()
@@ -1383,10 +1410,13 @@ final class RemoteClient: ObservableObject {
     }
 
     /// Streams Unicode text (English, Chinese, Emoji, URLs) to whichever macOS app currently has focus.
-    func sendTypeText(_ text: String, submit: Bool = false, directKeys: Bool = false) {
+    /// Optional `deleteBack` atomically deletes N trailing characters on Mac before inserting `text`
+    /// (used for iOS voice dictation & autocorrect live diff updates without duplicating text).
+    func sendTypeText(_ text: String, submit: Bool = false, directKeys: Bool = false, deleteBack: Int = 0) {
         sendCommand(RemoteCommand(
             kind: directKeys ? "type-keys" : "type-text",
             value: text,
+            dx: deleteBack > 0 ? Double(deleteBack) : nil,
             submit: submit ? true : nil
         ))
     }

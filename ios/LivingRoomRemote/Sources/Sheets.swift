@@ -1314,9 +1314,56 @@ struct SearchSheet: View {
 
 // MARK: - Universal Mac Remote Keyboard Sheet (Works Anywhere on macOS: Chrome, WeChat, Spotlight, Terminal, Living Room)
 
+/// Controls flushing / resetting a live diff-synced `LiveMacTextView` from external SwiftUI buttons
+/// (e.g. inline Return / Backspace / keyboard dismissal) without tearing down iOS Dictation mid-utterance.
+final class LiveMacTextController {
+    fileprivate weak var coordinator: LiveMacTextView.Coordinator?
+
+    func flush() {
+        coordinator?.flushNow()
+    }
+
+    func reset() {
+        coordinator?.flushAndReset()
+    }
+}
+
+/// UITextView subclass that hooks UIKit Dictation lifecycle callbacks so live voice input
+/// coalesces interim speech-recognition revisions locally instead of spamming partial pastes.
+final class DictationAwareTextView: UITextView {
+    var onDictationStart: (() -> Void)?
+    var onDictationEnd: (() -> Void)?
+
+    override func insertDictationResult(_ dictationResult: [UIDictationPhrase]) {
+        onDictationStart?()
+        super.insertDictationResult(dictationResult)
+    }
+
+    override func removeDictationResultPlaceholder(_ placeholder: Any, willInsertResult: Bool) {
+        if willInsertResult {
+            onDictationStart?()
+        } else {
+            onDictationEnd?()
+        }
+        super.removeDictationResultPlaceholder(placeholder, willInsertResult: willInsertResult)
+    }
+
+    override func dictationRecordingDidEnd() {
+        super.dictationRecordingDidEnd()
+        onDictationEnd?()
+    }
+
+    override func dictationRecognitionFailed() {
+        super.dictationRecognitionFailed()
+        onDictationEnd?()
+    }
+}
+
 struct LiveMacTextView: UIViewRepresentable {
     var shouldFocus: Bool
-    var onCommitText: (String) -> Void
+    var hasStickyModifier: Bool = false
+    var controller: LiveMacTextController? = nil
+    var onCommitDiff: (Int, String) -> Void
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onComposingChange: (String) -> Void
@@ -1326,7 +1373,7 @@ struct LiveMacTextView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UITextView {
-        let tv = UITextView()
+        let tv = DictationAwareTextView()
         tv.delegate = context.coordinator
         tv.backgroundColor = .clear
         tv.textColor = .white
@@ -1341,43 +1388,187 @@ struct LiveMacTextView: UIViewRepresentable {
         tv.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
         tv.text = Coordinator.sentinel
         tv.selectedRange = NSRange(location: 1, length: 0)
+        context.coordinator.attach(textView: tv)
+        controller?.coordinator = context.coordinator
+        tv.onDictationStart = { [weak coord = context.coordinator] in
+            coord?.noteDictationStarted()
+        }
+        tv.onDictationEnd = { [weak coord = context.coordinator] in
+            coord?.noteDictationEnded()
+        }
         return tv
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
         context.coordinator.parent = self
+        controller?.coordinator = context.coordinator
         if shouldFocus && !uiView.isFirstResponder {
             DispatchQueue.main.async {
                 uiView.becomeFirstResponder()
             }
         } else if !shouldFocus && uiView.isFirstResponder {
+            context.coordinator.flushAndReset()
             DispatchQueue.main.async {
                 uiView.resignFirstResponder()
             }
         }
     }
 
+    static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
+        coordinator.flushNow()
+    }
+
     final class Coordinator: NSObject, UITextViewDelegate {
         static let sentinel = "\u{200B}"
         var parent: LiveMacTextView
-        private var isResetting = false
+        private weak var textView: UITextView?
+        private var isMutatingInternally = false
+        private var syncedText: String = ""
+        private var lastObservedText: String = ""
+        private var wasComposing: Bool = false
+        private var dictationActive: Bool = false
+        private var dictationLikelyUntil: Date = .distantPast
+        private var flushWorkItem: DispatchWorkItem?
+        private var idleResetWorkItem: DispatchWorkItem?
 
         init(_ parent: LiveMacTextView) {
             self.parent = parent
         }
 
+        func attach(textView: UITextView) {
+            self.textView = textView
+        }
+
+        func noteDictationStarted() {
+            dictationActive = true
+            dictationLikelyUntil = Date().addingTimeInterval(3.0)
+        }
+
+        func noteDictationEnded() {
+            dictationActive = false
+            dictationLikelyUntil = .distantPast
+            // Give UIKit a short beat to deliver any final post-stop punctuation before flushing.
+            flushWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.flushNow()
+            }
+            flushWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+        }
+
+        private func isCurrentlyDictating(_ tv: UITextView) -> Bool {
+            if dictationActive { return true }
+            if tv.textInputMode?.primaryLanguage == "dictation" { return true }
+            return Date() < dictationLikelyUntil
+        }
+
+        private func strippedBuffer(_ tv: UITextView) -> String {
+            (tv.text ?? "").replacingOccurrences(of: Self.sentinel, with: "")
+        }
+
+        private func computeDiff(old: String, new: String) -> (deleteCount: Int, insert: String) {
+            let oldChars = Array(old)
+            let newChars = Array(new)
+            var prefix = 0
+            let limit = min(oldChars.count, newChars.count)
+            while prefix < limit && oldChars[prefix] == newChars[prefix] {
+                prefix += 1
+            }
+            let deleteCount = oldChars.count - prefix
+            let insert = prefix < newChars.count ? String(newChars[prefix...]) : ""
+            return (deleteCount, insert)
+        }
+
+        func flushNow() {
+            flushWorkItem?.cancel()
+            flushWorkItem = nil
+            guard let tv = textView else { return }
+            guard tv.markedTextRange == nil else { return }
+
+            let current = strippedBuffer(tv)
+            let diff = computeDiff(old: syncedText, new: current)
+            syncedText = current
+            lastObservedText = current
+            parent.onComposingChange("")
+
+            if diff.deleteCount > 0 || !diff.insert.isEmpty {
+                let safeDelete = min(diff.deleteCount, 120)
+                parent.onCommitDiff(safeDelete, diff.insert)
+            }
+
+            // If user backspaced everything down to empty (and dictation isn't active),
+            // safely restore the invisible sentinel outside textViewDidChange so further Backspaces work.
+            if current.isEmpty && !isCurrentlyDictating(tv) && (tv.text ?? "") != Self.sentinel {
+                isMutatingInternally = true
+                tv.text = Self.sentinel
+                tv.selectedRange = NSRange(location: 1, length: 0)
+                isMutatingInternally = false
+            }
+
+            scheduleIdleResetIfNeeded(tv)
+        }
+
+        func flushAndReset() {
+            flushNow()
+            guard let tv = textView else { return }
+            guard tv.markedTextRange == nil else { return }
+            resetBufferLocked(tv)
+        }
+
+        private func resetBufferLocked(_ tv: UITextView) {
+            idleResetWorkItem?.cancel()
+            idleResetWorkItem = nil
+            flushWorkItem?.cancel()
+            flushWorkItem = nil
+            syncedText = ""
+            lastObservedText = ""
+            wasComposing = false
+            parent.onComposingChange("")
+            isMutatingInternally = true
+            tv.text = Self.sentinel
+            tv.selectedRange = NSRange(location: 1, length: 0)
+            isMutatingInternally = false
+        }
+
+        private func scheduleIdleResetIfNeeded(_ tv: UITextView) {
+            idleResetWorkItem?.cancel()
+            idleResetWorkItem = nil
+            // Only compact the local buffer once it grows fairly long AND the user is completely idle.
+            guard syncedText.count >= 240 else { return }
+            let item = DispatchWorkItem { [weak self, weak tv] in
+                guard let self, let tv else { return }
+                guard tv.markedTextRange == nil, !self.isCurrentlyDictating(tv) else { return }
+                guard self.strippedBuffer(tv) == self.syncedText else { return }
+                self.resetBufferLocked(tv)
+            }
+            idleResetWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
+        }
+
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-            if isResetting { return true }
+            if isMutatingInternally { return true }
             // Let Chinese Pinyin / Japanese / Korean IME compose freely without sending unfinished syllables
             if textView.markedTextRange != nil {
+                wasComposing = true
                 return true
             }
-            if text == "\n" {
-                parent.onReturn()
+            // Sticky modifier shortcut (e.g. locked ⌘ + "c"): fire immediately without mutating buffer
+            if parent.hasStickyModifier, text.count == 1, text != "\n" {
+                flushNow()
+                parent.onCommitDiff(0, text)
                 return false
             }
-            // Backspace when buffer is empty (touching sentinel at index 0) -> send real Mac Backspace!
-            if text.isEmpty && range.length > 0 && range.location == 0 {
+            if text == "\n" {
+                flushNow()
+                parent.onReturn()
+                if !isCurrentlyDictating(textView) {
+                    resetBufferLocked(textView)
+                }
+                return false
+            }
+            // Backspace when buffer is already empty (touching sentinel at index 0) -> send real Mac Backspace!
+            if text.isEmpty && range.location == 0 && range.length == 1 && (textView.text ?? "") == Self.sentinel {
+                flushNow()
                 parent.onBackspace()
                 return false
             }
@@ -1385,31 +1576,103 @@ struct LiveMacTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            guard !isResetting else { return }
-            let raw = textView.text ?? ""
-            let stripped = raw.replacingOccurrences(of: Self.sentinel, with: "")
+            guard !isMutatingInternally else { return }
+            idleResetWorkItem?.cancel()
+            idleResetWorkItem = nil
 
+            let stripped = strippedBuffer(textView)
+
+            // CRITICAL: NEVER wipe `textView.text` inside textViewDidChange!
+            // Wiping breaks iOS on-device Speech Dictation's internal utterance range and causes
+            // iOS to re-insert the entire spoken sentence repeatedly on every hypothesis revision.
             if textView.markedTextRange != nil {
-                parent.onComposingChange(stripped)
+                wasComposing = true
+                let pending = computeDiff(old: syncedText, new: stripped)
+                if !pending.insert.isEmpty {
+                    parent.onComposingChange(pending.insert)
+                } else if let mRange = textView.markedTextRange, let mText = textView.text(in: mRange) {
+                    parent.onComposingChange(mText)
+                }
                 return
             }
 
-            parent.onComposingChange("")
-            if !stripped.isEmpty {
-                parent.onCommitText(stripped)
+            let cameFromComposing = wasComposing
+            wasComposing = false
+
+            // Detect iOS 16+ simultaneous keyboard + on-device dictation (where primaryLanguage stays "zh-Hans"):
+            // dictation either revises prior characters (obsDel > 0 && !obsIns.isEmpty) or streams multi-char chunks.
+            let obsDiff = computeDiff(old: lastObservedText, new: stripped)
+            let primaryIsDictation = textView.textInputMode?.primaryLanguage == "dictation"
+            let looksLikeRevision = obsDiff.deleteCount > 0 && !obsDiff.insert.isEmpty
+            let looksLikeMultiChunk = !cameFromComposing && obsDiff.deleteCount == 0 && obsDiff.insert.count >= 2
+            let rapidSecondBurst = looksLikeMultiChunk && flushWorkItem != nil
+            if primaryIsDictation || looksLikeRevision || rapidSecondBurst || (looksLikeMultiChunk && obsDiff.insert.count >= 4) {
+                dictationLikelyUntil = Date().addingTimeInterval(2.5)
             }
-            isResetting = true
-            textView.text = Self.sentinel
-            textView.selectedRange = NSRange(location: 1, length: 0)
-            isResetting = false
+            lastObservedText = stripped
+
+            let diff = computeDiff(old: syncedText, new: stripped)
+            if diff.deleteCount == 0 && diff.insert.isEmpty {
+                flushWorkItem?.cancel()
+                flushWorkItem = nil
+                parent.onComposingChange("")
+                scheduleIdleResetIfNeeded(textView)
+                return
+            }
+
+            let inDictation = isCurrentlyDictating(textView)
+
+            // Pure keyboard Backspace outside dictation: flush immediately for instant key feel!
+            if !inDictation && diff.insert.isEmpty && diff.deleteCount > 0 {
+                flushNow()
+                return
+            }
+
+            // Show live unsent delta in the green preview strip while coalescing
+            if !diff.insert.isEmpty {
+                parent.onComposingChange(diff.insert)
+            } else {
+                parent.onComposingChange("")
+            }
+
+            // Smart coalesce window:
+            // - Dictation: wait for natural clause/sentence breath so interim hypotheses settle locally
+            //   (zero duplicated text & zero Edit-menu strobe flashing!).
+            // - Initial 2-3 char multi-chunk (could be start of dictation or QuickType suggestion): 380ms.
+            // - Pinyin candidate commit: 80ms (imperceptible, batches rapid taps).
+            // - English / symbol typing: 140ms (batches whole words into a single clean paste).
+            let delay: TimeInterval
+            if inDictation {
+                let endsSentence: Bool = {
+                    guard let last = diff.insert.last else { return false }
+                    return "。！？.!?\n".contains(last)
+                }()
+                delay = endsSentence ? 0.45 : 0.75
+            } else if looksLikeMultiChunk {
+                delay = 0.38
+            } else if cameFromComposing {
+                delay = 0.08
+            } else {
+                delay = 0.14
+            }
+
+            flushWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.flushNow()
+            }
+            flushWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
-            guard !isResetting, textView.markedTextRange == nil else { return }
-            if textView.text == Self.sentinel && textView.selectedRange.location == 0 && textView.selectedRange.length == 0 {
-                isResetting = true
-                textView.selectedRange = NSRange(location: 1, length: 0)
-                isResetting = false
+            guard !isMutatingInternally,
+                  textView.markedTextRange == nil,
+                  !isCurrentlyDictating(textView) else { return }
+            let endLoc = (textView.text as NSString? ?? "").length
+            if textView.selectedRange.location != endLoc || textView.selectedRange.length != 0 {
+                isMutatingInternally = true
+                textView.selectedRange = NSRange(location: endLoc, length: 0)
+                isMutatingInternally = false
             }
         }
     }
@@ -1435,6 +1698,7 @@ struct RemoteKeyboardSheet: View {
     @State private var recentHistory: String = ""
     @State private var composingText: String = ""
     @State private var liveFocused: Bool = true
+    @State private var liveTextController = LiveMacTextController()
     @FocusState private var batchFocused: Bool
 
     private var activeTarget: TextTarget? {
@@ -1615,9 +1879,15 @@ struct RemoteKeyboardSheet: View {
                 // Full-bleed transparent live UITextView matches exact growing box height; tapping anywhere focuses keyboard
                 LiveMacTextView(
                     shouldFocus: liveFocused,
-                    onCommitText: { committed in
-                        client.sendTypeText(committed, submit: false)
-                        recentHistory.append(committed)
+                    controller: liveTextController,
+                    onCommitDiff: { deleteBack, committed in
+                        client.sendTypeText(committed, submit: false, deleteBack: deleteBack)
+                        if deleteBack > 0 && !recentHistory.isEmpty {
+                            recentHistory.removeLast(min(deleteBack, recentHistory.count))
+                        }
+                        if !committed.isEmpty {
+                            recentHistory.append(committed)
+                        }
                         if recentHistory.count > 2000 {
                             recentHistory = String(recentHistory.suffix(2000))
                         }
@@ -1647,6 +1917,7 @@ struct RemoteKeyboardSheet: View {
                 Button {
                     if let clip = UIPasteboard.general.string, !clip.isEmpty {
                         Haptics.shared.click()
+                        liveTextController.reset()
                         client.sendTypeText(clip, submit: false)
                         recentHistory.append(clip)
                         if recentHistory.count > 2000 {
@@ -1786,6 +2057,13 @@ struct RemoteKeyboardSheet: View {
     private func macKeyCap(_ title: String, combo: String, accent: Bool = false) -> some View {
         Button {
             Haptics.shared.tick()
+            if mode == .live {
+                if combo == "return" {
+                    liveTextController.reset()
+                } else {
+                    liveTextController.flush()
+                }
+            }
             client.sendKey(combo)
             if combo == "backspace" && !recentHistory.isEmpty {
                 recentHistory.removeLast()

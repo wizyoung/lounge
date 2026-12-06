@@ -20,6 +20,10 @@ func typeSystemText(string, bool) error {
 	return errors.New("系统文字输入仅在 macOS 上可用")
 }
 
+func typeSystemTextWithDelete(string, bool, int) error {
+	return errors.New("系统文字输入仅在 macOS 上可用")
+}
+
 func probeSystemFocusedInput() *TextTarget {
 	return nil
 }

@@ -166,6 +166,8 @@ struct ScreenShareView: View {
     @State private var controlMode: ScreenControlMode = .directTouch
     @State private var zoomScale: CGFloat = 1.0
     @State private var virtualResizeTask: Task<Void, Never>? = nil
+    @State private var streamStartTask: Task<Void, Never>? = nil
+    @State private var hasStartedStream: Bool = false
     @State private var measuredPortraitStage: CGSize = .zero
     @State private var measuredLandscapeStage: CGSize = .zero
     @State private var resetZoomTick: Int = 0
@@ -174,6 +176,7 @@ struct ScreenShareView: View {
     @State private var isLandscape: Bool = false
     @State private var inlineKeyboardActive: Bool = false
     @State private var inlineComposing: String = ""
+    @State private var inlineLiveController = LiveMacTextController()
     @State private var stickyCtrl: Bool = false
     @State private var stickyOpt: Bool = false
     @State private var stickyShift: Bool = false
@@ -235,24 +238,25 @@ struct ScreenShareView: View {
             OrientationLock.shared.unlockForScreenShare()
             updateIsLandscapeFlag()
             #endif
-            let targetHost = client.activeHost.isEmpty ? client.host : client.activeHost
-            let targetPort = client.activePort > 0 ? client.activePort : client.tcpPort
-            let initialDisplayID = resolveInitialScreenDisplayID()
-            let initialVirtualSize = preferredVirtualLogicalSize()
-            stream.start(
-                host: targetHost,
-                port: targetPort,
-                token: client.token,
-                isPonte: client.activeTransport == .ponte,
-                displayID: initialDisplayID,
-                audio: initialAudioEnabled,
-                audioOnly: false,
-                virtualDisplay: virtualDisplayBetaDefault,
-                virtualSize: initialVirtualSize
-            )
+            hasStartedStream = false
             startAppPolling()
+            if !virtualDisplayBetaDefault {
+                beginInitialStream()
+            } else {
+                // Wait briefly for GeometryReader to report the exact settled stage dimensions (typically 16-60ms)
+                // so the Virtual Display is created ONCE at the exact final aspect ratio (zero jitter/re-creation!).
+                streamStartTask?.cancel()
+                streamStartTask = Task {
+                    try? await Task.sleep(for: .milliseconds(160))
+                    guard !Task.isCancelled else { return }
+                    beginInitialStream()
+                }
+            }
         }
         .onDisappear {
+            streamStartTask?.cancel()
+            streamStartTask = nil
+            hasStartedStream = false
             virtualResizeTask?.cancel()
             virtualResizeTask = nil
             appPollTask?.cancel()
@@ -303,6 +307,7 @@ struct ScreenShareView: View {
                 }
                 Task { await client.fetchRunningApps() }
             } else if phase == .background {
+                stream.handleBackgroundTransition()
                 client.handleBackgroundTransition()
             }
         }
@@ -1120,6 +1125,28 @@ struct ScreenShareView: View {
         return CGSize(width: CGFloat(evenW), height: CGFloat(evenH))
     }
 
+    private func beginInitialStream() {
+        guard !hasStartedStream else { return }
+        hasStartedStream = true
+        streamStartTask?.cancel()
+        streamStartTask = nil
+        let targetHost = client.activeHost.isEmpty ? client.host : client.activeHost
+        let targetPort = client.activePort > 0 ? client.activePort : client.tcpPort
+        let initialDisplayID = resolveInitialScreenDisplayID()
+        let initialVirtualSize = preferredVirtualLogicalSize()
+        stream.start(
+            host: targetHost,
+            port: targetPort,
+            token: client.token,
+            isPonte: client.activeTransport == .ponte,
+            displayID: initialDisplayID,
+            audio: initialAudioEnabled,
+            audioOnly: false,
+            virtualDisplay: virtualDisplayBetaDefault,
+            virtualSize: initialVirtualSize
+        )
+    }
+
     private func recordMeasuredStageSize(_ size: CGSize) {
         guard size.width >= 180, size.height >= 180 else { return }
         // Ignore temporary height reductions while keyboard or running-apps strip is open
@@ -1132,11 +1159,29 @@ struct ScreenShareView: View {
             guard abs(size.width - measuredPortraitStage.width) >= 6 || abs(size.height - measuredPortraitStage.height) >= 6 else { return }
             measuredPortraitStage = size
         }
-        guard stream.virtualDisplayRequested, stageIsLand == isLandscape else { return }
+
+        // Before initial stream launch (Virtual Display mode): wait 65ms for fullScreenCover animation to settle,
+        // then start ONCE with the exact measured stage dimensions (zero aspect-ratio flicker on open!).
+        if !hasStartedStream && virtualDisplayBetaDefault {
+            streamStartTask?.cancel()
+            streamStartTask = Task {
+                try? await Task.sleep(for: .milliseconds(65))
+                guard !Task.isCancelled else { return }
+                beginInitialStream()
+            }
+            return
+        }
+
+        // Once running, NEVER resize/recreate the Virtual Display for minor same-orientation jitters —
+        // only resize if the orientation actually flipped and the geometry changed substantially!
+        guard hasStartedStream, stream.virtualDisplayRequested, stageIsLand == isLandscape else { return }
         let desired = computeVirtualLogicalSize(forStage: size)
+        let cur = stream.virtualLogicalSize
+        let orientationChanged = (cur.width > cur.height) != (desired.width > desired.height)
+        guard orientationChanged else { return }
         virtualResizeTask?.cancel()
         virtualResizeTask = Task {
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
             stream.updateVirtualDisplaySize(desired)
         }
@@ -1251,6 +1296,19 @@ struct ScreenShareView: View {
             Section("窗口操作") {
                 Button {
                     Haptics.shared.click()
+                    client.sendWindowLayout("pull-all", onDisplayID: stream.activeDisplayID)
+                } label: {
+                    Label("拉回该应用所有窗口", systemImage: "rectangle.stack.badge.plus")
+                }
+                Button {
+                    Haptics.shared.click()
+                    client.sendWindowLayout("restore-lounge", onDisplayID: stream.activeDisplayID)
+                    client.showToast("已恢复电视端 Lounge 主屏")
+                } label: {
+                    Label("恢复电视端 Lounge", systemImage: "tv.fill")
+                }
+                Button {
+                    Haptics.shared.click()
                     client.sendWindowLayout("minimize", onDisplayID: stream.activeDisplayID)
                 } label: {
                     Label("最小化到程序坞 (⌘M)", systemImage: "minus.circle")
@@ -1333,6 +1391,14 @@ struct ScreenShareView: View {
                 client.showToast("正在将 Dock 栏拉回当前屏…")
             } label: {
                 Label("拉回 Dock 栏到当前屏", systemImage: "dock.rectangle")
+            }
+
+            Button {
+                Haptics.shared.click()
+                client.sendWindowLayout("restore-lounge", onDisplayID: stream.activeDisplayID)
+                client.showToast("已恢复电视端 Lounge 主屏")
+            } label: {
+                Label("恢复电视端 Lounge", systemImage: "tv.fill")
             }
 
             Button {
@@ -1616,20 +1682,23 @@ struct ScreenShareView: View {
                             .underline()
                             .padding(.horizontal, 10)
                             .lineLimit(1)
+                            .truncationMode(.head)
                             .allowsHitTesting(false)
                     }
 
                     LiveMacTextView(
                         shouldFocus: inlineKeyboardActive,
-                        onCommitText: { committed in
+                        hasStickyModifier: hasAnyStickyModifier,
+                        controller: inlineLiveController,
+                        onCommitDiff: { deleteBack, committed in
                             inlineComposing = ""
-                            if hasAnyStickyModifier, committed.count == 1, let ch = committed.first,
+                            if deleteBack == 0, hasAnyStickyModifier, committed.count == 1, let ch = committed.first,
                                let keyName = mappedSingleCharKeyName(ch) {
                                 Haptics.shared.click()
                                 sendKeyWithStickyModifiers(keyName)
                             } else {
                                 clearStickyModifiers()
-                                client.sendTypeText(committed, submit: false, directKeys: false)
+                                client.sendTypeText(committed, submit: false, directKeys: false, deleteBack: deleteBack)
                             }
                         },
                         onBackspace: {
@@ -1650,16 +1719,19 @@ struct ScreenShareView: View {
 
                 inlineMiniButton("⌫") {
                     Haptics.shared.tick()
+                    inlineLiveController.flush()
                     sendKeyWithStickyModifiers("backspace")
                 }
 
                 inlineMiniButton("⏎", accent: true) {
                     Haptics.shared.tap()
+                    inlineLiveController.reset()
                     sendKeyWithStickyModifiers("return")
                 }
 
                 inlineMiniButton("整段") {
                     Haptics.shared.tap()
+                    inlineLiveController.reset()
                     inlineKeyboardActive = false
                     clearStickyModifiers()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
@@ -1669,6 +1741,7 @@ struct ScreenShareView: View {
 
                 Button {
                     Haptics.shared.tap()
+                    inlineLiveController.reset()
                     withAnimation(.easeInOut(duration: 0.18)) {
                         inlineKeyboardActive = false
                         inlineComposing = ""
@@ -1742,6 +1815,7 @@ struct ScreenShareView: View {
     private func inlineDynamicKey(_ title: String, baseKey: String) -> some View {
         Button {
             Haptics.shared.tick()
+            inlineLiveController.flush()
             sendKeyWithStickyModifiers(baseKey)
         } label: {
             Text(title)

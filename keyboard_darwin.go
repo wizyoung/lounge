@@ -294,10 +294,11 @@ var pbBridge struct {
 	clsNSData         uintptr
 	clsNSMutableArray uintptr
 
-	selGeneralPasteboard uintptr
-	selChangeCount       uintptr
-	selClearContents     uintptr
-	selPasteboardItems   uintptr
+	selGeneralPasteboard     uintptr
+	selChangeCount           uintptr
+	selClearContents         uintptr
+	selPrepareForNewContents uintptr
+	selPasteboardItems       uintptr
 	selTypes             uintptr
 	selDataForType       uintptr
 	selSetStringForType  uintptr
@@ -364,6 +365,7 @@ func loadPasteboardBridge() bool {
 		pbBridge.selGeneralPasteboard = pbBridge.selReg("generalPasteboard")
 		pbBridge.selChangeCount = pbBridge.selReg("changeCount")
 		pbBridge.selClearContents = pbBridge.selReg("clearContents")
+		pbBridge.selPrepareForNewContents = pbBridge.selReg("prepareForNewContentsWithOptions:")
 		pbBridge.selPasteboardItems = pbBridge.selReg("pasteboardItems")
 		pbBridge.selTypes = pbBridge.selReg("types")
 		pbBridge.selDataForType = pbBridge.selReg("dataForType:")
@@ -479,6 +481,19 @@ func snapshotPasteboardLocked() ([]savedPBItem, bool) {
 	return out, true
 }
 
+// NSPasteboardContentsCurrentHostOnly (1 << 0, macOS 10.12+): keeps transient pasteboard
+// writes strictly local to this Mac so Continuity / Universal Clipboard NEVER broadcasts
+// typed text back to the user's iPhone or iPad.
+const nsPasteboardContentsCurrentHostOnly uintptr = 1
+
+func clearPasteboardLocalOnlyLocked(pb uintptr) {
+	if pbBridge.selPrepareForNewContents != 0 {
+		pbBridge.msg1(pb, pbBridge.selPrepareForNewContents, nsPasteboardContentsCurrentHostOnly)
+		return
+	}
+	pbBridge.msg0(pb, pbBridge.selClearContents)
+}
+
 func setTransientPasteboardTextLocked(text string) (int64, bool) {
 	if !loadPasteboardBridge() {
 		return 0, false
@@ -493,7 +508,7 @@ func setTransientPasteboardTextLocked(text string) (int64, bool) {
 	if pb == 0 {
 		return 0, false
 	}
-	pbBridge.msg0(pb, pbBridge.selClearContents)
+	clearPasteboardLocalOnlyLocked(pb)
 
 	item := pbBridge.msg0(pbBridge.msg0(pbBridge.msg0(pbBridge.clsPasteboardItem, pbBridge.selAlloc), pbBridge.selInit), pbBridge.selAutorelease)
 	if item == 0 {
@@ -534,7 +549,7 @@ func restorePasteboardLocked(items []savedPBItem, expectedChangeCount int64) {
 	if pbBridge.msgInt(pb, pbBridge.selChangeCount) != expectedChangeCount {
 		return
 	}
-	pbBridge.msg0(pb, pbBridge.selClearContents)
+	clearPasteboardLocalOnlyLocked(pb)
 	if len(items) == 0 {
 		return
 	}
@@ -572,17 +587,65 @@ var textSession struct {
 	timer       *time.Timer
 }
 
+// postBackspacesFastLocked sends N consecutive Backspace keys on an isolated private CGEventSource.
+func postBackspacesFastLocked(count int) error {
+	if count <= 0 {
+		return nil
+	}
+	if count > 120 {
+		count = 120
+	}
+	keySrc := quartz.sourceCreate(-1) // kCGEventSourceStatePrivate
+	if keySrc != 0 {
+		defer quartz.release(keySrc)
+	}
+	for i := 0; i < count; i++ {
+		down := quartz.keyboard(keySrc, 51, true)
+		if down == 0 {
+			return errors.New("无法创建退格键事件")
+		}
+		quartz.setFlags(down, 0)
+		quartz.post(0, down)
+		quartz.release(down)
+
+		time.Sleep(6 * time.Millisecond)
+
+		up := quartz.keyboard(keySrc, 51, false)
+		if up == 0 {
+			return errors.New("无法创建退格键释放事件")
+		}
+		quartz.setFlags(up, 0)
+		quartz.post(0, up)
+		quartz.release(up)
+
+		if i+1 < count {
+			time.Sleep(6 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
 // typeSystemText types arbitrary Unicode text (Chinese, English, Emoji, URLs, multiline) into
 // ANY frontmost macOS app reliably — bypassing Chinese IME (WeType / Pinyin) hijacking while
-// preserving the user's real clipboard.
+// preserving the user's real clipboard and blocking Universal Clipboard sync.
 func typeSystemText(text string, submit bool) error {
+	return typeSystemTextWithDelete(text, submit, 0)
+}
+
+// typeSystemTextWithDelete atomically sends deleteBack backspaces (for iOS voice dictation &
+// autocorrect diff revisions) followed by pasting text, strictly local-host-only (never firing
+// macOS Universal Clipboard).
+func typeSystemTextWithDelete(text string, submit bool, deleteBack int) error {
 	if err := loadPointer(); err != nil {
 		return err
 	}
 	if !pointerPermissionFast() && !pointerPermission() {
 		return errors.New("需要辅助功能权限才能在电脑任意位置输入文字")
 	}
-	if text == "" {
+	if deleteBack < 0 {
+		deleteBack = 0
+	}
+	if text == "" && deleteBack == 0 {
 		if submit {
 			return postKeyCodeFlags(36, 0)
 		}
@@ -591,6 +654,23 @@ func typeSystemText(text string, submit bool) error {
 
 	textSession.mu.Lock()
 	defer textSession.mu.Unlock()
+
+	if deleteBack > 0 {
+		if err := postBackspacesFastLocked(deleteBack); err != nil {
+			return err
+		}
+		if text != "" || submit {
+			// Give Electron/WebKit/AppKit a brief beat to process deletions before paste/return.
+			time.Sleep(18 * time.Millisecond)
+		}
+	}
+
+	if text == "" {
+		if submit {
+			return postKeyCodeFlags(36, 0)
+		}
+		return nil
+	}
 
 	if textSession.timer != nil {
 		textSession.timer.Stop()
@@ -614,7 +694,7 @@ func typeSystemText(text string, submit bool) error {
 			time.Sleep(40 * time.Millisecond)
 			_ = postKeyCodeFlags(36, 0)
 		}
-		textSession.timer = time.AfterFunc(450*time.Millisecond, func() {
+		textSession.timer = time.AfterFunc(1200*time.Millisecond, func() {
 			textSession.mu.Lock()
 			defer textSession.mu.Unlock()
 			if !textSession.active {

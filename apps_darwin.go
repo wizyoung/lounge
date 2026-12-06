@@ -295,9 +295,142 @@ func activateRunningMacApp(pid int32, bundleID string) error {
 	return errors.New("无法激活目标应用")
 }
 
+type savedVirtualWin struct {
+	pid   int32
+	frame mygo.Rectangle
+}
+
 var savedVirtualWindows struct {
 	mu     sync.Mutex
-	frames map[int32]mygo.Rectangle
+	frames map[uint32]savedVirtualWin
+}
+
+var loungeTVHooks struct {
+	mu            sync.RWMutex
+	shouldKeepTV  func() bool
+	restoreOnTV   func()
+}
+
+func setLoungeTVRestoreHooks(shouldKeep func() bool, restore func()) {
+	loungeTVHooks.mu.Lock()
+	loungeTVHooks.shouldKeepTV = shouldKeep
+	loungeTVHooks.restoreOnTV = restore
+	loungeTVHooks.mu.Unlock()
+}
+
+func axWindowID(axWin uintptr) uint32 {
+	if axWin == 0 || !loadAXBridge() || axBridge.axGetWindowID == nil {
+		return 0
+	}
+	var wid uint32
+	if axBridge.axGetWindowID(axWin, &wid) == 0 {
+		return wid
+	}
+	return 0
+}
+
+func windowCenterInsideRect(frame mygo.Rectangle, bounds cgRect) bool {
+	cx := float64(frame.X) + float64(frame.Width)*0.5
+	cy := float64(frame.Y) + float64(frame.Height)*0.5
+	return cx >= bounds.Origin.X && cx <= bounds.Origin.X+bounds.Size.W &&
+		cy >= bounds.Origin.Y && cy <= bounds.Origin.Y+bounds.Size.H
+}
+
+// withAllStandardAXWindows iterates EVERY real standard AXWindow belonging to axApp
+// (skipping Finder's AXScrollArea Desktop and tiny overlays) while safely holding CF refs alive.
+func withAllStandardAXWindows(axApp uintptr, fn func(win uintptr, wid uint32)) int {
+	if axApp == 0 || !loadAXBridge() {
+		return 0
+	}
+	seen := make(map[uint32]bool)
+	count := 0
+
+	attrFocused := makeCFStr("AXFocusedWindow")
+	attrWins := makeCFStr("AXWindows")
+	defer axBridge.cfRelease(attrFocused)
+	defer axBridge.cfRelease(attrWins)
+
+	var focused uintptr
+	if axBridge.axCopyAttr(axApp, attrFocused, &focused) == 0 && focused != 0 {
+		if isRealStandardAXWindow(focused) {
+			wid := axWindowID(focused)
+			if wid != 0 {
+				seen[wid] = true
+			}
+			fn(focused, wid)
+			count++
+		}
+		axBridge.cfRelease(focused)
+	}
+
+	var arr uintptr
+	if axBridge.axCopyAttr(axApp, attrWins, &arr) == 0 && arr != 0 {
+		defer axBridge.cfRelease(arr)
+		n := axBridge.cfArrCount(arr)
+		for i := int64(0); i < n && i < 32; i++ {
+			w := axBridge.cfArrAt(arr, i)
+			if !isRealStandardAXWindow(w) {
+				continue
+			}
+			wid := axWindowID(w)
+			if wid != 0 && seen[wid] {
+				continue
+			}
+			if wid != 0 {
+				seen[wid] = true
+			}
+			fn(w, wid)
+			count++
+		}
+	}
+	return count
+}
+
+func getFocusedStandardAXWindowMeta(axApp uintptr) (uint32, mygo.Rectangle, bool) {
+	if axApp == 0 || !loadAXBridge() {
+		return 0, mygo.Rectangle{}, false
+	}
+	var wid uint32
+	var rect mygo.Rectangle
+	ok := false
+	withBestStandardAXWindow(axApp, func(win uintptr) {
+		if f, fok := readAXWindowFrame(win); fok {
+			wid = axWindowID(win)
+			rect = f
+			ok = true
+		}
+	})
+	return wid, rect, ok
+}
+
+// maybeRestoreLoungeOnTVKeepingFocus restores Lounge's fullscreen Space on the physical TV whenever a popup
+// window (e.g. WeChat "在独立窗口显示") knocked the TV away from Lounge — and immediately returns keyboard
+// focus to the user's app on the Phone Virtual Display so the TV stays on Lounge while the phone keeps working!
+func maybeRestoreLoungeOnTVKeepingFocus(refocusPID int32, refocusBundle string, virtualDisplayID uint32, force bool) {
+	loungeTVHooks.mu.RLock()
+	shouldKeep := loungeTVHooks.shouldKeepTV
+	restore := loungeTVHooks.restoreOnTV
+	loungeTVHooks.mu.RUnlock()
+
+	if !force {
+		if shouldKeep == nil || !shouldKeep() {
+			return
+		}
+		if isOwnMainWindowOnScreen() {
+			return
+		}
+	}
+	if restore != nil {
+		restore()
+	}
+	_ = activateRunningMacApp(int32(os.Getpid()), "local.tvcontroller.livingroom")
+	time.Sleep(200 * time.Millisecond)
+
+	// Re-focus the user's Virtual Display app cleanly (now that its windows live on Virtual Display,
+	// activating it keeps the TV undisturbed on Lounge's Fullscreen Space!).
+	if refocusPID > 0 && !strings.EqualFold(refocusBundle, "local.tvcontroller.livingroom") && virtualDisplayID > 0 {
+		_ = activateRunningMacApp(refocusPID, refocusBundle)
+	}
 }
 
 func readAXWindowFrame(axWin uintptr) (mygo.Rectangle, bool) {
@@ -474,18 +607,22 @@ func rememberVirtualWindowFrame(pid int32, axWin uintptr) {
 	if !ok {
 		return
 	}
+	key := axWindowID(axWin)
+	if key == 0 {
+		key = uint32(pid) | 0x80000000
+	}
 	savedVirtualWindows.mu.Lock()
 	if savedVirtualWindows.frames == nil {
-		savedVirtualWindows.frames = make(map[int32]mygo.Rectangle)
+		savedVirtualWindows.frames = make(map[uint32]savedVirtualWin)
 	}
-	if _, exists := savedVirtualWindows.frames[pid]; !exists {
-		savedVirtualWindows.frames[pid] = orig
+	if _, exists := savedVirtualWindows.frames[key]; !exists {
+		savedVirtualWindows.frames[key] = savedVirtualWin{pid: pid, frame: orig}
 	}
 	savedVirtualWindows.mu.Unlock()
 }
 
-// restoreMovedVirtualWindows returns any app windows that were squeezed onto a narrow Virtual Display
-// back to their exact original display position and size when Virtual Display closes.
+// restoreMovedVirtualWindows returns EVERY app window that was moved onto a narrow Virtual Display
+// back to its exact original display position and size when Virtual Display closes.
 func restoreMovedVirtualWindows() {
 	savedVirtualWindows.mu.Lock()
 	if len(savedVirtualWindows.frames) == 0 {
@@ -500,14 +637,35 @@ func restoreMovedVirtualWindows() {
 		return
 	}
 
-	for pid, frame := range snapshot {
+	byPID := make(map[int32]map[uint32]mygo.Rectangle)
+	for key, entry := range snapshot {
+		if byPID[entry.pid] == nil {
+			byPID[entry.pid] = make(map[uint32]mygo.Rectangle)
+		}
+		byPID[entry.pid][key] = entry.frame
+	}
+
+	for pid, winFrames := range byPID {
 		axApp := axBridge.axCreateApp(pid)
 		if axApp == 0 {
 			continue
 		}
-		withBestStandardAXWindow(axApp, func(win uintptr) {
-			setAXWindowExactFrame(win, frame)
+		restoredAny := false
+		withAllStandardAXWindows(axApp, func(win uintptr, wid uint32) {
+			if f, ok := winFrames[wid]; ok {
+				setAXWindowExactFrame(win, f)
+				restoredAny = true
+			}
 		})
+		if !restoredAny {
+			// Fallback if window ID changed or was synthetic
+			for _, f := range winFrames {
+				withBestStandardAXWindow(axApp, func(win uintptr) {
+					setAXWindowExactFrame(win, f)
+				})
+				break
+			}
+		}
 		axBridge.cfRelease(axApp)
 	}
 }
@@ -515,6 +673,13 @@ func restoreMovedVirtualWindows() {
 // moveAppMainWindowToDisplay relocates an application's frontmost standard window cleanly onto targetDisplayID
 // (fitting even narrow portrait Virtual Displays!) and activates the app.
 func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint32) error {
+	if strings.EqualFold(strings.TrimSpace(bundleID), "local.tvcontroller.livingroom") {
+		virtualFollow.mu.Lock()
+		vid := virtualFollow.displayID
+		virtualFollow.mu.Unlock()
+		maybeRestoreLoungeOnTVKeepingFocus(0, "", vid, true)
+		return nil
+	}
 	if err := loadPointer(); err != nil {
 		return err
 	}
@@ -555,9 +720,13 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 	defer axBridge.cfRelease(actRaise)
 
 	isCompactTarget := targetArea.Width <= 960 || targetArea.Height > targetArea.Width
+	movedOffDisplay := false
 	moveOne := func(win uintptr) {
 		if isCompactTarget {
-			rememberVirtualWindowFrame(pid, win)
+			if cur, ok := readAXWindowFrame(win); ok && !windowCenterInsideRect(cur, db) {
+				rememberVirtualWindowFrame(pid, win)
+				movedOffDisplay = true
+			}
 		}
 		moveAXWindowToFitDisplay(win, targetArea)
 		axBridge.axSetAttr(win, attrMain, axBridge.cfBoolTrue)
@@ -565,12 +734,43 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 		axBridge.axSetAttr(axApp, attrFront, axBridge.cfBoolTrue)
 	}
 
-	// Give freshly activated apps a brief settle window so AXWindows reflects standard windows cleanly
-	for attempt := 0; attempt < 4; attempt++ {
-		if withBestStandardAXWindow(axApp, moveOne) {
-			return nil
+	// On Virtual Display, rescue ALL off-display standard windows of this app (e.g. WeChat main +
+	// independent chat window "在独立窗口显示") so zero child windows stay stranded on the TV!
+	if isCompactTarget {
+		for attempt := 0; attempt < 4; attempt++ {
+			var movedCount int
+			var firstWin uintptr
+			// First pull every off-display window, then refit/raise the focused window on top
+			withAllStandardAXWindows(axApp, func(win uintptr, _ uint32) {
+				if cur, ok := readAXWindowFrame(win); ok {
+					if !windowCenterInsideRect(cur, db) {
+						moveOne(win)
+						movedCount++
+					} else if firstWin == 0 {
+						firstWin = win
+					}
+				}
+			})
+			if movedCount > 0 {
+				maybeRestoreLoungeOnTVKeepingFocus(pid, bundleID, targetDisplayID, false)
+				return nil
+			}
+			if firstWin != 0 {
+				// All windows already on Virtual Display — ensure focused one fits cleanly and is raised
+				if withBestStandardAXWindow(axApp, moveOne) {
+					return nil
+				}
+			}
+			time.Sleep(55 * time.Millisecond)
 		}
-		time.Sleep(55 * time.Millisecond)
+	} else {
+		// Give freshly activated apps a brief settle window so AXWindows reflects standard windows cleanly
+		for attempt := 0; attempt < 4; attempt++ {
+			if withBestStandardAXWindow(axApp, moveOne) {
+				return nil
+			}
+			time.Sleep(55 * time.Millisecond)
+		}
 	}
 
 	// Finder special case: if user has NO open Finder window (only Desktop AXScrollArea), open Home folder
@@ -581,6 +781,9 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 			for attempt := 0; attempt < 10; attempt++ {
 				time.Sleep(60 * time.Millisecond)
 				if withBestStandardAXWindow(axApp, moveOne) {
+					if movedOffDisplay && isCompactTarget {
+						maybeRestoreLoungeOnTVKeepingFocus(pid, bundleID, targetDisplayID, false)
+					}
 					return nil
 				}
 			}
@@ -799,7 +1002,14 @@ func setActiveVirtualDisplayForFollow(displayID uint32) {
 
 	go func(targetID uint32, stop <-chan struct{}) {
 		lastPID, _ := getFrontmostRegularApp()
-		ticker := time.NewTicker(320 * time.Millisecond)
+		var lastFocusedWID uint32
+		if lastPID > 0 && loadAXBridge() && pointerPermissionFast() {
+			if axApp := axBridge.axCreateApp(lastPID); axApp != 0 {
+				lastFocusedWID, _, _ = getFocusedStandardAXWindowMeta(axApp)
+				axBridge.cfRelease(axApp)
+			}
+		}
+		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
@@ -808,63 +1018,81 @@ func setActiveVirtualDisplayForFollow(displayID uint32) {
 				return
 			case <-ticker.C:
 				pid, bundleID := getFrontmostRegularApp()
-				if pid <= 0 || pid == lastPID {
+				if pid <= 0 {
 					continue
 				}
-				lastPID = pid
 				if strings.EqualFold(bundleID, "local.tvcontroller.livingroom") {
+					lastPID = pid
+					lastFocusedWID = 0
 					continue
 				}
-				// Only auto-pull apps while the user is actively interacting from their phone
+				// Only auto-pull windows while the user is actively interacting from their phone
 				if timeSinceRemoteInteraction() > 15*time.Second {
+					lastPID = pid
 					continue
 				}
 				if !loadAXBridge() || !pointerPermissionFast() || loadPointer() != nil || quartz.displayBounds == nil {
 					continue
 				}
-				// Wait briefly so newly launched/document apps (e.g. Sublime Text / Preview) finish creating their window
+
+				// Inspect BOTH frontmost app AND its currently focused window ID (catches WeChat
+				// "在独立窗口显示", Chrome Cmd+N, Finder Cmd+N, Preferences, and all child popup windows
+				// even when the same app was already frontmost!).
+				var curWID uint32
+				var curRect mygo.Rectangle
+				var hasWin bool
+				if axApp := axBridge.axCreateApp(pid); axApp != 0 {
+					curWID, curRect, hasWin = getFocusedStandardAXWindowMeta(axApp)
+					axBridge.cfRelease(axApp)
+				}
+
+				appSwitched := (pid != lastPID)
+				windowSwitched := hasWin && curWID != 0 && curWID != lastFocusedWID
+				if !appSwitched && !windowSwitched {
+					continue
+				}
+				lastPID = pid
+				if curWID != 0 {
+					lastFocusedWID = curWID
+				}
+
+				db := quartz.displayBounds(targetID)
+				if db.Size.W < 100 || db.Size.H < 100 {
+					continue
+				}
+				if hasWin && windowCenterInsideRect(curRect, db) {
+					continue
+				}
+
+				// Wait briefly so newly opened windows (Sublime Text / WeChat chat popup / Preview) settle
 				select {
 				case <-stop:
 					return
-				case <-time.After(190 * time.Millisecond):
+				case <-time.After(160 * time.Millisecond):
 				}
-				// Re-verify still targeting the same active virtual display and app
 				virtualFollow.mu.Lock()
 				stillActive := (virtualFollow.displayID == targetID)
 				virtualFollow.mu.Unlock()
 				if !stillActive {
 					return
 				}
-				db := quartz.displayBounds(targetID)
-				if db.Size.W < 100 || db.Size.H < 100 {
-					continue
-				}
-				// Check whether the app's best standard window is already on the Virtual Display
-				alreadyOnVirtual := false
-				axApp := axBridge.axCreateApp(pid)
-				if axApp != 0 {
-					withBestStandardAXWindow(axApp, func(win uintptr) {
-						if frame, ok := readAXWindowFrame(win); ok {
-							cx := float64(frame.X) + float64(frame.Width)*0.5
-							cy := float64(frame.Y) + float64(frame.Height)*0.5
-							if cx >= db.Origin.X && cx <= db.Origin.X+db.Size.W &&
-								cy >= db.Origin.Y && cy <= db.Origin.Y+db.Size.H {
-								alreadyOnVirtual = true
-							}
-						}
-					})
+
+				// Re-check focused window after settle, then pull off-display window(s) onto Virtual Display
+				// and immediately restore Lounge on the TV if this popup knocked the TV off Lounge's Space!
+				_ = moveAppMainWindowToDisplay(pid, bundleID, targetID)
+				if axApp := axBridge.axCreateApp(pid); axApp != 0 {
+					if wAfter, _, ok := getFocusedStandardAXWindowMeta(axApp); ok && wAfter != 0 {
+						lastFocusedWID = wAfter
+					}
 					axBridge.cfRelease(axApp)
-				}
-				if !alreadyOnVirtual {
-					_ = moveAppMainWindowToDisplay(pid, bundleID, targetID)
 				}
 			}
 		}
 	}(displayID, stopCh)
 }
 
-// applyWindowLayoutPreset resizes, tiles, shrinks, or minimizes the frontmost regular app's
-// standard window cleanly inside targetDisplayID — making 1-tap window management effortless on a phone!
+// applyWindowLayoutPreset resizes, tiles, shrinks, minimizes, rescues all app windows,
+// or restores Lounge on the TV cleanly with 1 tap from the phone!
 func applyWindowLayoutPreset(preset string, targetDisplayID uint32) error {
 	preset = strings.ToLower(strings.TrimSpace(preset))
 	if preset == "" {
@@ -872,6 +1100,14 @@ func applyWindowLayoutPreset(preset string, targetDisplayID uint32) error {
 	}
 	if preset == "close" {
 		return postKeyCombo("cmd+w")
+	}
+	if preset == "restore-lounge" {
+		curPID, curBundle := getFrontmostRegularApp()
+		virtualFollow.mu.Lock()
+		vid := virtualFollow.displayID
+		virtualFollow.mu.Unlock()
+		maybeRestoreLoungeOnTVKeepingFocus(curPID, curBundle, vid, true)
+		return nil
 	}
 	if err := loadPointer(); err != nil {
 		return err
@@ -898,6 +1134,9 @@ func applyWindowLayoutPreset(preset string, targetDisplayID uint32) error {
 	}
 	if quartz.displayBounds == nil || targetDisplayID == 0 {
 		return errors.New("无法获取当前显示器尺寸")
+	}
+	if preset == "pull-all" {
+		return moveAppMainWindowToDisplay(pid, bundleID, targetDisplayID)
 	}
 	db := quartz.displayBounds(targetDisplayID)
 	if db.Size.W < 100 || db.Size.H < 100 {

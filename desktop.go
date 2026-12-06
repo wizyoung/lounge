@@ -81,7 +81,7 @@ type desktop struct {
 }
 
 func newDesktop(controller *Controller) *desktop {
-	return &desktop{
+	d := &desktop{
 		controller:      controller,
 		userAgentSuffix: safariUserAgentSuffix(),
 		tabs:            make(map[string]*siteTab),
@@ -90,6 +90,21 @@ func newDesktop(controller *Controller) *desktop {
 		wasFullScreen:   true,
 		hdmiVol:         100,
 	}
+	setLoungeTVRestoreHooks(
+		func() bool {
+			s := controller.Snapshot()
+			return !s.Hidden && s.Screen != "external"
+		},
+		func() {
+			s := controller.Snapshot()
+			if s.Hidden {
+				_, _ = controller.Send(Command{Kind: "show"})
+				return
+			}
+			mygo.App.Focus()
+		},
+	)
+	return d
 }
 
 func (d *desktop) start() {
@@ -874,7 +889,11 @@ func (d *desktop) executeFast(cmd Command, state State) error {
 		if len(cmd.Value) > 16000 {
 			return errors.New("输入内容过长")
 		}
-		return typeSystemText(cmd.Value, cmd.Submit)
+		deleteBack := int(math.Round(cmd.DX))
+		if deleteBack < 0 {
+			deleteBack = 0
+		}
+		return typeSystemTextWithDelete(cmd.Value, cmd.Submit, deleteBack)
 
 	case "type-keys":
 		noteRemoteInteraction()

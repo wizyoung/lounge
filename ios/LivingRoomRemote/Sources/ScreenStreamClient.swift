@@ -87,6 +87,7 @@ private final class H264DecodeState: @unchecked Sendable {
     var activeWS: URLSessionWebSocketTask?
     var activeAudioWS: URLSessionWebSocketTask?
     var isActiveFlag: Bool = false
+    var isBackgrounded: Bool = false
 
     weak var displayLayer: AVSampleBufferDisplayLayer?
     var timebase: CMTimebase?
@@ -175,7 +176,7 @@ final class ScreenStreamClient: ObservableObject {
     @Published var virtualDisplayNotice: String? = nil
     @Published var lastErrorDetail: String? = nil
 
-    private var virtualLogicalSize: CGSize = CGSize(width: 720, height: 1440)
+    private(set) var virtualLogicalSize: CGSize = CGSize(width: 720, height: 1440)
 
     // Dedicated high-priority decode queue; never blocks SwiftUI main thread
     private let decodeQueue = DispatchQueue(label: "livingroom.screen.decode", qos: .userInteractive)
@@ -253,6 +254,10 @@ final class ScreenStreamClient: ObservableObject {
         self.virtualDisplayRequested = !audioOnly && virtualDisplay
         if virtualSize.width >= 200 && virtualSize.height >= 200 {
             self.virtualLogicalSize = virtualSize
+            if !audioOnly && virtualDisplay {
+                // Pre-seed exact aspect ratio from frame 0 so the canvas never flashes 16:9 -> portrait!
+                self.videoSize = CGSize(width: virtualSize.width * 2, height: virtualSize.height * 2)
+            }
         }
         self.virtualDisplayNotice = nil
         self.isActive = true
@@ -263,7 +268,10 @@ final class ScreenStreamClient: ObservableObject {
         let tb = layer.flatMap { ensureDisplayTimebase(for: $0) }
         let state = decodeState
         let syncAudio = self.audioEnabled && !audioOnly
-        state.socketLock.withLock { state.isActiveFlag = true }
+        state.socketLock.withLock {
+            state.isActiveFlag = true
+            state.isBackgrounded = false
+        }
         decodeQueue.async {
             state.displayLayer = layer
             state.timebase = tb
@@ -384,8 +392,20 @@ final class ScreenStreamClient: ObservableObject {
         stats.reset()
     }
 
+    func handleBackgroundTransition() {
+        guard isActive else { return }
+        // Keep the WebSocket & Virtual Display 100% alive while briefly switched out (e.g. replying to a message),
+        // but stop feeding VideoToolbox/AVSampleBufferDisplayLayer in background so iOS never errors the decoder!
+        decodeState.socketLock.withLock {
+            decodeState.isBackgrounded = true
+        }
+    }
+
     func handleForegroundResume() {
         guard isActive else { return }
+        decodeState.socketLock.withLock {
+            decodeState.isBackgrounded = false
+        }
         if let layer = displayLayer {
             layer.sampleBufferRenderer.flush()
         }
@@ -1200,6 +1220,14 @@ final class ScreenStreamClient: ObservableObject {
 
         decodeState.framesInWindow += 1
         decodeState.bytesInWindow += data.count
+
+        // While app is briefly backgrounded (e.g. user swiped out to reply to a message),
+        // keep ACKs flowing so the socket & Virtual Display stay alive, without crashing VideoToolbox!
+        let bg = decodeState.socketLock.withLock { decodeState.isBackgrounded }
+        if bg {
+            decodeState.waitingForKeyframe = true
+            return
+        }
 
         guard let layer = decodeState.displayLayer else { return }
         let renderer = layer.sampleBufferRenderer
