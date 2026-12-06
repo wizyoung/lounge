@@ -1309,6 +1309,19 @@ final class RemoteClient: ObservableObject {
         sendCommand(RemoteCommand(kind: "dock-swipe", value: dir))
     }
 
+    /// Ensures the macOS cursor sits on `displayFrame` before firing Space/Mission Control swipe,
+    /// because macOS applies Spaces & Mission Control strictly to whichever display holds the cursor.
+    func sendDockSwipeAction(_ dir: String, onDisplayFrame displayFrame: CGRect) {
+        if displayFrame.width > 1, displayFrame.height > 1 {
+            sendPointerAbsHover(x: Double(displayFrame.midX), y: Double(displayFrame.midY))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                self?.sendDockSwipeAction(dir)
+            }
+        } else {
+            sendDockSwipeAction(dir)
+        }
+    }
+
     /// Real-time 2-finger macOS Pinch-to-Zoom (Quartz Magnify gesture).
     /// phase: 1 = began, 2 = changed, 4 = ended, 8 = cancelled
     func sendPinchZoom(delta: Double, phase: Int) {

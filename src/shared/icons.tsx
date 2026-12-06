@@ -255,8 +255,26 @@ export function resolveBrandTheme(source: Source): string {
   return themed.has(brand) ? brand : 'generic';
 }
 
+const OFFICIAL_BRAND_LABELS: Record<string, string> = {
+  bilibili: 'bilibili',
+  youtube: 'YouTube',
+  tencent: '腾讯视频',
+  iqiyi: '爱奇艺',
+  douyin: '抖音',
+  '7movies': '7movies',
+  ddys: '低端影视',
+  netflix: 'Netflix',
+  disney: 'Disney+',
+  youku: '优酷',
+  mango: '芒果TV',
+  douyu: '斗鱼',
+  huya: '虎牙',
+  twitch: 'Twitch',
+  cctv: '央视网',
+};
+
 /**
- * Renders a crisp unified brand mark for built-in & preset platforms, or a clean favicon / typographic
+ * Renders a crisp unified official brand mark for all 15 preset platforms, or a clean favicon / typographic
  * monogram badge for user-added websites (like Emby, Jellyfin, custom NAS, etc.).
  */
 export function SiteMark({
@@ -281,359 +299,30 @@ export function SiteMark({
     );
   }
 
+  if (icon === 'douyu') {
+    return (
+      <div className={`site-mark brand-douyu ${modeClass}`}>
+        <div className="douyu-official-wrap" aria-hidden="true">
+          <span className="douyu-official-bg" />
+          <img src="/logos/douyu.png" alt="" draggable={false} className="douyu-official-img" />
+        </div>
+        {!compact && <span className="site-mark-word">{OFFICIAL_BRAND_LABELS.douyu}</span>}
+      </div>
+    );
+  }
+
+  if (icon in OFFICIAL_BRAND_LABELS) {
+    return (
+      <div className={`site-mark brand-${icon} official-brand ${modeClass}`}>
+        <div className="official-logo-wrap" aria-hidden="true">
+          <img src={`/logos/${icon}.png`} alt="" draggable={false} className="official-logo-img" />
+        </div>
+        {!compact && <span className="site-mark-word">{OFFICIAL_BRAND_LABELS[icon]}</span>}
+      </div>
+    );
+  }
+
   switch (icon) {
-    case 'bilibili':
-      return (
-        <div className={`site-mark brand-bilibili ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <path
-              d="M15 8.5 20.5 14M33 8.5 27.5 14"
-              stroke={poster ? '#ffffff' : '#fb7299'}
-              strokeWidth="3.4"
-              strokeLinecap="round"
-            />
-            <rect
-              x="6"
-              y="14"
-              width="36"
-              height="25"
-              rx="7.5"
-              fill={poster ? 'rgba(255,255,255,0.12)' : 'none'}
-              stroke={poster ? '#ffffff' : '#fb7299'}
-              strokeWidth="3.4"
-            />
-            <path
-              d="M16 24v4M32 24v4"
-              stroke="#ffffff"
-              strokeWidth="3.4"
-              strokeLinecap="round"
-            />
-          </svg>
-          {!compact && <span className="site-mark-word">bilibili</span>}
-        </div>
-      );
-
-    case 'youtube':
-      return (
-        <div className={`site-mark brand-youtube ${modeClass}`}>
-          <svg viewBox="0 0 56 40" aria-hidden="true">
-            <rect width="56" height="40" rx="11" fill="#ff0033" />
-            <path d="m23 12 14 8-14 8Z" fill="#fff" />
-          </svg>
-          {!compact && <span className="site-mark-word">YouTube</span>}
-        </div>
-      );
-
-    case 'tencent':
-      return (
-        <div className={`site-mark brand-tencent ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <path d="M9 9.5C9 6.6 12.2 4.8 14.8 6.2L39.5 19.7C42.2 21.2 42.2 25 39.5 26.5L14.8 40C12.2 41.4 9 39.6 9 36.7Z" fill="#19c2f0" />
-            <path d="M13 13.5 34.5 23.1 13 33.5Z" fill="#ffbe3b" />
-            <path d="M15 18 27 23.2 15 28.8Z" fill="#67e856" />
-          </svg>
-          {!compact && <span className="site-mark-word">腾讯视频</span>}
-        </div>
-      );
-
-    case 'iqiyi':
-      return (
-        <div className={`site-mark brand-iqiyi ${modeClass}`}>
-          <span className="iqiyi-glyph">iQIYI</span>
-        </div>
-      );
-
-    case 'netflix':
-      return (
-        <div className={`site-mark brand-netflix ${modeClass}`}>
-          <span className="netflix-glyph">{compact ? 'N' : 'NETFLIX'}</span>
-        </div>
-      );
-
-    case 'disney':
-      return (
-        <div className={`site-mark brand-disney ${modeClass}`}>
-          <svg viewBox="0 0 112 58" aria-hidden="true">
-            <defs>
-              <linearGradient id="disneyArc" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#38bdf8" />
-                <stop offset="55%" stopColor="#60a5fa" />
-                <stop offset="100%" stopColor="#e0f2fe" />
-              </linearGradient>
-            </defs>
-            <path
-              d="M14 27C28 6 72 4 95 21"
-              fill="none"
-              stroke="url(#disneyArc)"
-              strokeWidth="4.2"
-              strokeLinecap="round"
-            />
-            <circle cx="96" cy="22" r="2.8" fill="#e0f2fe" />
-            <text
-              x="48"
-              y="47"
-              textAnchor="middle"
-              fill="#ffffff"
-              fontSize="28"
-              fontWeight="800"
-              fontFamily="Georgia, 'Times New Roman', serif"
-              fontStyle="italic"
-              letterSpacing="-0.6"
-            >
-              Disney
-            </text>
-            <path d="M97 31v13M90.5 37.5h13" stroke="#38bdf8" strokeWidth="3.8" strokeLinecap="round" />
-          </svg>
-        </div>
-      );
-
-    case 'youku':
-      return (
-        <div className={`site-mark brand-youku ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <defs>
-              <linearGradient id="ykBlue" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#38bdf8" />
-                <stop offset="100%" stopColor="#2563eb" />
-              </linearGradient>
-              <linearGradient id="ykPink" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#ff3b6b" />
-                <stop offset="100%" stopColor="#ff7aa2" />
-              </linearGradient>
-            </defs>
-            {/* Iconic Youku overlapping blue/pink play chevron */}
-            <path
-              d="M14 13.5 34.5 24"
-              stroke="url(#ykBlue)"
-              strokeWidth="8.5"
-              strokeLinecap="round"
-            />
-            <path
-              d="M14 34.5 34.5 24"
-              stroke="url(#ykPink)"
-              strokeWidth="8.5"
-              strokeLinecap="round"
-            />
-            <circle cx="14" cy="24" r="4.2" fill="#22d3ee" />
-          </svg>
-          {!compact && <span className="site-mark-word">优酷</span>}
-        </div>
-      );
-
-    case 'mango':
-      return (
-        <div className={`site-mark brand-mango ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <defs>
-              <linearGradient id="mgGrad" x1="15%" y1="10%" x2="85%" y2="95%">
-                <stop offset="0%" stopColor="#ffb703" />
-                <stop offset="55%" stopColor="#ff7a00" />
-                <stop offset="100%" stopColor="#ff4800" />
-              </linearGradient>
-            </defs>
-            {/* Stylized Mango TV vibrant orange fruit + curved notch */}
-            <path
-              d="M27.5 8.5C35.5 11 40 19 38.5 27.5 36.8 36.8 27.2 42 18.2 40.2 11.5 38.8 8.2 33.4 9.5 26.8 10.8 20.5 18 17.5 22 12.2 23.6 10 25.4 8 27.5 8.5Z"
-              fill={poster ? '#ffffff' : 'url(#mgGrad)'}
-            />
-            <path
-              d="M21.5 20.5 31 25.8 21.5 31.2Z"
-              fill={poster ? '#ff6200' : '#ffffff'}
-              opacity="0.96"
-            />
-            <path
-              d="M26 7.5C29.5 4.8 34.5 5 36.5 7.5 33.5 9.5 29.2 9.8 26 7.5Z"
-              fill={poster ? '#bbf7d0' : '#4ade80'}
-            />
-          </svg>
-          {!compact && <span className="site-mark-word">芒果TV</span>}
-        </div>
-      );
-
-    case 'douyu':
-      return (
-        <div className={`site-mark brand-douyu ${modeClass}`}>
-          <div className="douyu-official-wrap" aria-hidden="true">
-            {!poster && <span className="douyu-official-bg" />}
-            <img src="/logos/douyu.png" alt="" draggable={false} className="douyu-official-img" />
-          </div>
-          {!compact && <span className="site-mark-word">斗鱼</span>}
-        </div>
-      );
-
-    case 'huya':
-      return (
-        <div className={`site-mark brand-huya ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <defs>
-              <linearGradient id="hyGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#ffc300" />
-                <stop offset="100%" stopColor="#ff7b00" />
-              </linearGradient>
-            </defs>
-            {!poster && <rect x="4" y="4" width="40" height="40" rx="12" fill="url(#hyGrad)" />}
-            {/* Iconic Huya stylized tiger face with ears & fangs */}
-            <path
-              d="M13 15.5 19.5 19.5A12 12 0 0 1 28.5 19.5L35 15.5 34 25.5C34 32 29.5 36.5 24 36.5S14 32 14 25.5Z"
-              fill="#ffffff"
-            />
-            <circle cx="19.5" cy="25.5" r="2.2" fill="#1e1b24" />
-            <circle cx="28.5" cy="25.5" r="2.2" fill="#1e1b24" />
-            <path d="M21.5 30.5 24 32.5 26.5 30.5" fill="none" stroke="#ff7b00" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          {!compact && <span className="site-mark-word">虎牙</span>}
-        </div>
-      );
-
-    case 'twitch':
-      return (
-        <div className={`site-mark brand-twitch ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            {/* Iconic Twitch purple Glitch speech-bubble logo */}
-            <path
-              d="M11 6 7 12.5V37h9v6.5L22.5 37H29l12-12V6H11Z"
-              fill={poster ? 'rgba(255,255,255,0.22)' : '#9146ff'}
-            />
-            <path
-              d="M36.5 23.5 30.5 29.5H23l-5 5v-5h-6V10.5h24.5v13Z"
-              fill="#ffffff"
-            />
-            <rect x="27.5" y="15" width="3.4" height="9.5" rx="0.8" fill="#7c3aed" />
-            <rect x="19.5" y="15" width="3.4" height="9.5" rx="0.8" fill="#7c3aed" />
-          </svg>
-          {!compact && <span className="site-mark-word">Twitch</span>}
-        </div>
-      );
-
-    case 'cctv':
-      return (
-        <div className={`site-mark brand-cctv ${modeClass}`}>
-          <svg viewBox="0 0 64 40" aria-hidden="true">
-            <rect
-              x="2"
-              y="4"
-              width="60"
-              height="32"
-              rx="9"
-              fill={poster ? 'rgba(255,255,255,0.18)' : '#dc2626'}
-              stroke={poster ? 'rgba(255,255,255,0.42)' : 'none'}
-              strokeWidth="1.5"
-            />
-            <text
-              x="32"
-              y="26.5"
-              textAnchor="middle"
-              fill="#ffffff"
-              fontSize="17"
-              fontWeight="900"
-              fontStyle="italic"
-              fontFamily="-apple-system, BlinkMacSystemFont, sans-serif"
-              letterSpacing="0.5"
-            >
-              CCTV
-            </text>
-          </svg>
-          {!compact && <span className="site-mark-word">央视网</span>}
-        </div>
-      );
-
-    case 'douyin':
-      return (
-        <div className={`site-mark brand-douyin ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <rect
-              x="4"
-              y="4"
-              width="40"
-              height="40"
-              rx="12"
-              fill={poster ? 'rgba(255,255,255,0.06)' : '#12131a'}
-              stroke="rgba(255,255,255,0.16)"
-              strokeWidth="1.2"
-            />
-            <g transform="translate(-1.3, -1.0)">
-              <path
-                d="M27.5 13v14.8a5.6 5.6 0 1 1-4-5.35v3.35a2.35 2.35 0 1 0 1.4 2.15V13h2.6c.45 2.7 2.55 4.9 5.3 5.25v2.85c-2-.15-3.85-.85-5.3-2.1Z"
-                fill="#25f4ee"
-              />
-            </g>
-            <g transform="translate(1.3, 1.0)">
-              <path
-                d="M27.5 13v14.8a5.6 5.6 0 1 1-4-5.35v3.35a2.35 2.35 0 1 0 1.4 2.15V13h2.6c.45 2.7 2.55 4.9 5.3 5.25v2.85c-2-.15-3.85-.85-5.3-2.1Z"
-                fill="#fe2c55"
-              />
-            </g>
-            <path
-              d="M27.5 13v14.8a5.6 5.6 0 1 1-4-5.35v3.35a2.35 2.35 0 1 0 1.4 2.15V13h2.6c.45 2.7 2.55 4.9 5.3 5.25v2.85c-2-.15-3.85-.85-5.3-2.1Z"
-              fill="#ffffff"
-            />
-          </svg>
-          {!compact && <span className="site-mark-word">抖音</span>}
-        </div>
-      );
-
-    case '7movies':
-      return (
-        <div className={`site-mark brand-7movies ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <defs>
-              <linearGradient id="m7Grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#c084fc" />
-                <stop offset="100%" stopColor="#7c3aed" />
-              </linearGradient>
-            </defs>
-            <rect
-              x="4"
-              y="4"
-              width="40"
-              height="40"
-              rx="12"
-              fill={poster ? 'rgba(255,255,255,0.16)' : 'url(#m7Grad)'}
-              stroke={poster ? 'rgba(255,255,255,0.28)' : 'none'}
-              strokeWidth="1.2"
-            />
-            <path d="M15 15h18l-10 19" fill="none" stroke="#ffffff" strokeWidth="4.6" strokeLinecap="round" strokeLinejoin="round" />
-            <circle cx="32.5" cy="31.5" r="3.4" fill="#fde047" />
-          </svg>
-          {!compact && <span className="site-mark-word">7movies</span>}
-        </div>
-      );
-
-    case 'ddys':
-      return (
-        <div className={`site-mark brand-ddys ${modeClass}`}>
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <defs>
-              <linearGradient id="ddGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#fbbf24" />
-                <stop offset="100%" stopColor="#d97706" />
-              </linearGradient>
-            </defs>
-            <rect
-              x="4"
-              y="4"
-              width="40"
-              height="40"
-              rx="12"
-              fill={poster ? 'rgba(18,14,10,0.88)' : 'url(#ddGrad)'}
-            />
-            <text
-              x="24"
-              y="30.5"
-              textAnchor="middle"
-              fill={poster ? '#fbbf24' : '#14110b'}
-              fontSize="19"
-              fontWeight="900"
-              fontFamily="-apple-system, BlinkMacSystemFont, sans-serif"
-              letterSpacing="-0.5"
-            >
-              DD
-            </text>
-          </svg>
-          {!compact && <span className="site-mark-word">低端影视</span>}
-        </div>
-      );
-
     case 'movie':
       return (
         <div className={`site-mark brand-generic ${modeClass}`}>

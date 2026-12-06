@@ -205,36 +205,70 @@ button svg {
   gap: 0;
 }
 
+/* Unified Official HD Brand Logo Tiles */
+.official-logo-wrap {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  overflow: hidden;
+  flex-shrink: 0;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+.site-mark.poster .official-logo-wrap {
+  width: clamp(48px, 4.1vw, 66px);
+  height: clamp(48px, 4.1vw, 66px);
+  border-radius: clamp(13px, 1.15vw, 18px);
+}
+
+.site-mark.compact .official-logo-wrap {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+
+.official-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 /* Official Douyu shark-hugging-rocket PNG mark */
 .douyu-official-wrap {
   position: relative;
-  width: 48px;
-  height: 48px;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
 
 .site-mark.poster {
-  gap: clamp(7px, 0.72vw, 11px);
+  gap: clamp(9px, 0.85vw, 14px);
   max-width: 92%;
 }
 
 .site-mark.poster .douyu-official-wrap {
-  width: clamp(50px, 4.4vw, 72px);
-  height: clamp(50px, 4.4vw, 72px);
+  width: clamp(48px, 4.1vw, 66px);
+  height: clamp(48px, 4.1vw, 66px);
+  border-radius: clamp(13px, 1.15vw, 18px);
 }
 
 .site-mark.compact .douyu-official-wrap {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
 }
 
 .douyu-official-bg {
   position: absolute;
-  inset: 4px;
-  border-radius: 12px;
+  inset: 0;
   background: linear-gradient(135deg, #ff9b1f, #ff4e00);
 }
 

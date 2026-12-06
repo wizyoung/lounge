@@ -29,6 +29,7 @@ struct ScreenShareView: View {
 
     var initialAudioEnabled: Bool = false
 
+    @AppStorage("lr.screenShareDisplayID") private var savedScreenDisplayID: Int = 0
     @StateObject private var stream = ScreenStreamClient()
     @State private var controlMode: ScreenControlMode = .directTouch
     @State private var zoomScale: CGFloat = 1.0
@@ -180,12 +181,13 @@ struct ScreenShareView: View {
             #endif
             let targetHost = client.activeHost.isEmpty ? client.host : client.activeHost
             let targetPort = client.activePort > 0 ? client.activePort : client.tcpPort
+            let initialDisplayID = resolveInitialScreenDisplayID()
             stream.start(
                 host: targetHost,
                 port: targetPort,
                 token: client.token,
                 isPonte: client.activeTransport == .ponte,
-                displayID: Int(client.state.displayId),
+                displayID: initialDisplayID,
                 audio: initialAudioEnabled,
                 audioOnly: false
             )
@@ -363,16 +365,18 @@ struct ScreenShareView: View {
                 .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
             }
 
-            // Display Picker (icon-only circle when Mac has multiple displays)
+            // Prominent Display Picker pill showing active display name (Mac Built-in <-> External TV)
             if stream.displays.count > 1 {
                 Menu {
                     ForEach(stream.displays) { d in
                         Button {
                             Haptics.shared.tap()
+                            savedScreenDisplayID = d.id
                             stream.switchDisplay(d.id)
                         } label: {
                             HStack {
-                                Text("\(d.label) (\(d.width)×\(d.height))")
+                                Image(systemName: d.isBuiltIn ? "laptopcomputer" : "tv")
+                                Text("\(displayDisplayName(d)) (\(d.width)×\(d.height))")
                                 if d.id == stream.activeDisplayID {
                                     Image(systemName: "checkmark")
                                 }
@@ -380,14 +384,24 @@ struct ScreenShareView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "display.2")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
+                    HStack(spacing: 4) {
+                        Image(systemName: activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(activeStreamDisplayShortTitle)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
                 }
-                .accessibilityLabel("切屏")
+                .accessibilityLabel("切换显示器")
             }
 
             // Explicit Force Landscape / Portrait toggle (iOS only; Mac Catalyst window resizes freely)
@@ -770,17 +784,17 @@ struct ScreenShareView: View {
 
                 hudPill(icon: "arrow.left.square", title: "左桌面") {
                     Haptics.shared.tap()
-                    client.sendDockSwipeAction("left")
+                    client.sendDockSwipeAction("left", onDisplayFrame: stream.displayFrame)
                 }
 
                 hudPill(icon: "arrow.right.square", title: "右桌面") {
                     Haptics.shared.tap()
-                    client.sendDockSwipeAction("right")
+                    client.sendDockSwipeAction("right", onDisplayFrame: stream.displayFrame)
                 }
 
                 hudPill(icon: "rectangle.3.group", title: "调度") {
                     Haptics.shared.tap()
-                    client.sendDockSwipeAction("up")
+                    client.sendDockSwipeAction("up", onDisplayFrame: stream.displayFrame)
                 }
             }
             .padding(.horizontal, 2)
@@ -1157,6 +1171,37 @@ struct ScreenShareView: View {
         }
     }
 
+    private var activeStreamDisplay: StreamDisplayInfo? {
+        stream.displays.first(where: { $0.id == stream.activeDisplayID }) ?? stream.displays.first
+    }
+
+    private func displayDisplayName(_ d: StreamDisplayInfo) -> String {
+        if let known = client.state.displays.first(where: { Int($0.id) == d.id }), !known.label.isEmpty {
+            return d.isBuiltIn ? "Mac 内屏" : known.label
+        }
+        return d.isBuiltIn ? "Mac 内屏" : d.label
+    }
+
+    private var activeStreamDisplayShortTitle: String {
+        guard let d = activeStreamDisplay else { return "切屏" }
+        if d.isBuiltIn { return "内屏" }
+        let name = displayDisplayName(d)
+        return name.count > 8 ? String(name.prefix(8)) : name
+    }
+
+    private func resolveInitialScreenDisplayID() -> Int {
+        let online = client.state.displays
+        if savedScreenDisplayID > 0, online.contains(where: { Int($0.id) == savedScreenDisplayID }) {
+            return savedScreenDisplayID
+        }
+        // Prefer Mac Built-in work display by default on multi-display setups so Screen Share opens
+        // directly on the user's desktop instead of showing the TV's fullscreen Lounge home UI.
+        if let builtIn = online.first(where: { $0.internalDisplay }) {
+            return Int(builtIn.id)
+        }
+        return Int(client.state.displayId)
+    }
+
     private func updateIsLandscapeFlag() {
         #if !targetEnvironment(macCatalyst)
         if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
@@ -1265,8 +1310,9 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         private var lastDirectDragSendTime: TimeInterval = 0
         private var directDragging: Bool = false
 
-        private var lastTwoFingerPoint: CGPoint = .zero
-        private var didTwoFingerScroll: Bool = false
+        private var pinchStartScale: CGFloat = 1.0
+        private var pinchAnchorInVideo: CGPoint = .zero
+        private var pinchStartOffset: CGPoint = .zero
 
         private var threeFingerOrigin: CGPoint = .zero
         private var threeFingerAxis: Int = 0
@@ -1456,39 +1502,31 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             }
         }
 
-        @objc func handleTwoFingerPan(_ g: UIPanGestureRecognizer) {
+        func handleTwoFingerPinchBegan(midpointInContainer: CGPoint) {
             guard let container else { return }
             let sv = container.scrollView
-            let isPinching = sv.isZooming
-                || sv.pinchGestureRecognizer?.state == .began
-                || sv.pinchGestureRecognizer?.state == .changed
-            if isPinching {
-                if didTwoFingerScroll {
-                    didTwoFingerScroll = false
-                    parent.client.sendPointerScrollEnd()
-                }
-                return
-            }
-            let pt = g.location(in: container)
-            switch g.state {
-            case .began:
-                lastTwoFingerPoint = pt
-                didTwoFingerScroll = false
-            case .changed:
-                let dx = Double(pt.x - lastTwoFingerPoint.x)
-                let dy = Double(pt.y - lastTwoFingerPoint.y)
-                lastTwoFingerPoint = pt
-                if hypot(dx, dy) > 0.3 {
-                    didTwoFingerScroll = true
-                    parent.client.sendPointerScroll(dx: dx * 2.3, dy: dy * 2.3)
-                }
-            case .ended, .cancelled, .failed:
-                if didTwoFingerScroll {
-                    didTwoFingerScroll = false
-                    parent.client.sendPointerScrollEnd()
-                }
-            default:
-                break
+            pinchStartScale = sv.zoomScale
+            pinchStartOffset = sv.contentOffset
+            let ptInVideo = container.convert(midpointInContainer, to: container.videoView)
+            pinchAnchorInVideo = ptInVideo
+        }
+
+        func handleTwoFingerPinchChanged(scaleFactor: CGFloat, midpointInContainer: CGPoint) {
+            guard let container else { return }
+            let sv = container.scrollView
+            let nextScale = max(sv.minimumZoomScale, min(sv.maximumZoomScale, pinchStartScale * scaleFactor))
+            sv.zoomScale = nextScale
+            container.centerVideoInScrollView()
+            // Keep the pinched point anchored smoothly under the user's fingers
+            if nextScale > 1.01 {
+                let targetX = pinchAnchorInVideo.x * nextScale - midpointInContainer.x
+                let targetY = pinchAnchorInVideo.y * nextScale - midpointInContainer.y
+                let maxOffX = max(0, sv.contentSize.width - sv.bounds.width)
+                let maxOffY = max(0, sv.contentSize.height - sv.bounds.height)
+                sv.contentOffset = CGPoint(
+                    x: max(-sv.contentInset.left, min(maxOffX - sv.contentInset.right, targetX)),
+                    y: max(-sv.contentInset.top, min(maxOffY - sv.contentInset.bottom, targetY))
+                )
             }
         }
 
@@ -1511,6 +1549,11 @@ struct ScreenVideoCanvas: UIViewRepresentable {
                         threeFingerAxis = abs(dx) >= abs(dy) ? 1 : 2
                         lastDockSendTime = now
                         Haptics.shared.tick()
+                        // Align macOS cursor to the viewed display so Spaces/Mission Control acts on THIS display
+                        let df = parent.stream.displayFrame
+                        if df.width > 1, df.height > 1 {
+                            parent.client.sendPointerAbsHover(x: Double(df.midX), y: Double(df.midY))
+                        }
                         parent.client.sendDockSwipe(offset: 0, axis: threeFingerAxis, phase: 1)
                     }
                 }
@@ -1562,9 +1605,11 @@ struct ScreenVideoCanvas: UIViewRepresentable {
                 return true
             }
             #endif
-            if let sv = container?.scrollView,
-               let pinch = sv.pinchGestureRecognizer,
-               (gestureRecognizer === pinch || otherGestureRecognizer === pinch) {
+            // Allow RawScreenTrackpadGestureRecognizer and ScreenTwoFingerGestureRecognizer to coexist
+            // during the first milliseconds of a two-finger touchdown so landing fingers slightly apart
+            // never blocks Mac two-finger scrolling!
+            if (gestureRecognizer is RawScreenTrackpadGestureRecognizer && otherGestureRecognizer is ScreenTwoFingerGestureRecognizer)
+                || (gestureRecognizer is ScreenTwoFingerGestureRecognizer && otherGestureRecognizer is RawScreenTrackpadGestureRecognizer) {
                 return true
             }
             return false
@@ -1585,7 +1630,7 @@ final class ScreenZoomContainerView: UIView {
     private var longPressGR: UILongPressGestureRecognizer?
     private var oneFingerPanGR: UIPanGestureRecognizer?
     private var rawTrackpadGR: RawScreenTrackpadGestureRecognizer?
-    private var twoFingerPanGR: UIPanGestureRecognizer?
+    private var twoFingerSmartGR: ScreenTwoFingerGestureRecognizer?
     private var threeFingerPanGR: UIPanGestureRecognizer?
 
     #if targetEnvironment(macCatalyst)
@@ -2038,6 +2083,7 @@ final class ScreenZoomContainerView: UIView {
 
         let rawTrackpad = RawScreenTrackpadGestureRecognizer()
         rawTrackpad.cancelsTouchesInView = false
+        rawTrackpad.delegate = target
         rawTrackpad.sensitivityProvider = { [weak target] in
             target?.parent.client.trackpadSensitivity ?? 1.45
         }
@@ -2051,12 +2097,26 @@ final class ScreenZoomContainerView: UIView {
         addGestureRecognizer(rawTrackpad)
         rawTrackpadGR = rawTrackpad
 
-        let twoPan = UIPanGestureRecognizer(target: target, action: #selector(ScreenVideoCanvas.Coordinator.handleTwoFingerPan(_:)))
-        twoPan.minimumNumberOfTouches = 2
-        twoPan.maximumNumberOfTouches = 2
-        twoPan.delegate = target
-        addGestureRecognizer(twoPan)
-        twoFingerPanGR = twoPan
+        // Unified 2-finger smart recognizer: prioritizes 120Hz Mac scrolling EVEN WHEN ZOOMED IN,
+        // and only triggers viewport pinch-zoom on intentional finger spread/pinch (>= 22pt separation delta).
+        scrollView.pinchGestureRecognizer?.isEnabled = false
+        let twoSmart = ScreenTwoFingerGestureRecognizer()
+        twoSmart.cancelsTouchesInView = false
+        twoSmart.delegate = target
+        twoSmart.onScroll = { [weak target] dx, dy in
+            target?.parent.client.sendPointerScroll(dx: dx, dy: dy)
+        }
+        twoSmart.onScrollEnd = { [weak target] in
+            target?.parent.client.sendPointerScrollEnd()
+        }
+        twoSmart.onPinchBegan = { [weak target] mid in
+            target?.handleTwoFingerPinchBegan(midpointInContainer: mid)
+        }
+        twoSmart.onPinchChanged = { [weak target] scale, mid in
+            target?.handleTwoFingerPinchChanged(scaleFactor: scale, midpointInContainer: mid)
+        }
+        addGestureRecognizer(twoSmart)
+        twoFingerSmartGR = twoSmart
 
         let threePan = UIPanGestureRecognizer(target: target, action: #selector(ScreenVideoCanvas.Coordinator.handleThreeFingerPan(_:)))
         threePan.minimumNumberOfTouches = 3
@@ -2088,18 +2148,17 @@ final class ScreenZoomContainerView: UIView {
             singleTapGR?.isEnabled = true
             oneFingerPanGR?.isEnabled = !zoomed
             rawTrackpadGR?.isEnabled = false
-            twoFingerPanGR?.isEnabled = !zoomed
+            twoFingerSmartGR?.isEnabled = true
             scrollView.panGestureRecognizer.isEnabled = zoomed
             scrollView.panGestureRecognizer.minimumNumberOfTouches = 1
-            scrollView.panGestureRecognizer.maximumNumberOfTouches = 2
+            scrollView.panGestureRecognizer.maximumNumberOfTouches = 1
         case .trackpad:
             singleTapGR?.isEnabled = false
             oneFingerPanGR?.isEnabled = false
             rawTrackpadGR?.isEnabled = true
-            twoFingerPanGR?.isEnabled = !zoomed
-            scrollView.panGestureRecognizer.isEnabled = zoomed
-            scrollView.panGestureRecognizer.minimumNumberOfTouches = 2
-            scrollView.panGestureRecognizer.maximumNumberOfTouches = 2
+            twoFingerSmartGR?.isEnabled = true
+            // Keep 2-finger scroll 100% dedicated to Mac scrolling even when zoomed in!
+            scrollView.panGestureRecognizer.isEnabled = false
         }
         #endif
     }
@@ -2296,6 +2355,154 @@ final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
         activeTouch = nil
         moveUnlocked = false
         state = (state == .began || state == .changed) ? .cancelled : .failed
+    }
+}
+
+/// Unified 2-finger smart gesture recognizer for ScreenShareView:
+/// - Parallel two-finger swipes ALWAYS scroll the remote Mac (even while zoomed in!).
+/// - Intentional finger spread / pinch (>= 22pt distance change exceeding parallel motion)
+///   smoothly zooms the local viewport without false-triggering during vertical scrolling.
+final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
+    var onScroll: ((Double, Double) -> Void)?
+    var onScrollEnd: (() -> Void)?
+    var onPinchBegan: ((CGPoint) -> Void)?
+    var onPinchChanged: ((CGFloat, CGPoint) -> Void)?
+
+    private enum Mode { case undecided, scroll, pinch }
+    private var mode: Mode = .undecided
+    private var trackedTouches: [UITouch] = []
+    private var originMid: CGPoint = .zero
+    private var lastMid: CGPoint = .zero
+    private var originDist: CGFloat = 0
+    private var didEmitScroll: Bool = false
+
+    override func reset() {
+        super.reset()
+        mode = .undecided
+        trackedTouches.removeAll()
+        didEmitScroll = false
+        originDist = 0
+    }
+
+    private func activePair(from event: UIEvent) -> [UITouch]? {
+        let active = (event.allTouches ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }
+        guard active.count == 2 else { return nil }
+        return Array(active)
+    }
+
+    private func pairMetrics(_ pair: [UITouch], in view: UIView) -> (mid: CGPoint, dist: CGFloat) {
+        let p0 = pair[0].preciseLocation(in: view)
+        let p1 = pair[1].preciseLocation(in: view)
+        let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+        let dist = max(1.0, hypot(p1.x - p0.x, p1.y - p0.y))
+        return (mid, dist)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        let activeCount = (event.allTouches ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }.count
+        if activeCount > 2 {
+            finishAndCleanup(cancelled: true)
+            return
+        }
+        guard activeCount == 2, let v = view, let pair = activePair(from: event) else { return }
+        trackedTouches = pair
+        let m = pairMetrics(pair, in: v)
+        originMid = m.mid
+        lastMid = m.mid
+        originDist = m.dist
+        mode = .undecided
+        didEmitScroll = false
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        let activeCount = (event.allTouches ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }.count
+        if activeCount > 2 {
+            finishAndCleanup(cancelled: true)
+            return
+        }
+        guard activeCount == 2, let v = view, let pair = activePair(from: event) else { return }
+        if trackedTouches.count != 2 {
+            trackedTouches = pair
+            let m = pairMetrics(pair, in: v)
+            originMid = m.mid
+            lastMid = m.mid
+            originDist = m.dist
+            mode = .undecided
+            didEmitScroll = false
+            return
+        }
+
+        let m = pairMetrics(pair, in: v)
+        let totalPan = hypot(m.mid.x - originMid.x, m.mid.y - originMid.y)
+        let distDelta = abs(m.dist - originDist)
+
+        if mode == .undecided {
+            // Require clear deliberate pinch/spread (>= 22pt and dominating pan) before zooming;
+            // otherwise commit immediately to buttery 120Hz Mac scrolling!
+            if distDelta >= 22.0 && distDelta > totalPan * 1.15 {
+                mode = .pinch
+                state = .began
+                onPinchBegan?(m.mid)
+            } else if totalPan >= 5.5 {
+                mode = .scroll
+                state = .began
+                let dx = Double(m.mid.x - lastMid.x)
+                let dy = Double(m.mid.y - lastMid.y)
+                lastMid = m.mid
+                if hypot(dx, dy) > 0.2 {
+                    didEmitScroll = true
+                    onScroll?(dx * 2.35, dy * 2.35)
+                }
+            }
+            return
+        }
+
+        switch mode {
+        case .scroll:
+            let dx = Double(m.mid.x - lastMid.x)
+            let dy = Double(m.mid.y - lastMid.y)
+            lastMid = m.mid
+            if hypot(dx, dy) > 0.2 {
+                didEmitScroll = true
+                onScroll?(dx * 2.35, dy * 2.35)
+            }
+            state = .changed
+        case .pinch:
+            let scale = m.dist / max(1.0, originDist)
+            onPinchChanged?(scale, m.mid)
+            state = .changed
+        case .undecided:
+            break
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        let remaining = (event.allTouches ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }.count
+        if remaining < 2 {
+            finishAndCleanup(cancelled: false)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        finishAndCleanup(cancelled: true)
+    }
+
+    private func finishAndCleanup(cancelled: Bool) {
+        if didEmitScroll {
+            didEmitScroll = false
+            onScrollEnd?()
+        }
+        trackedTouches.removeAll()
+        if state == .began || state == .changed {
+            state = cancelled ? .cancelled : .ended
+        } else {
+            state = .failed
+        }
+        mode = .undecided
     }
 }
 
