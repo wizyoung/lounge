@@ -702,7 +702,7 @@ func (d *desktop) buildTrayMenu() *mygo.Menu {
 
 func (d *desktop) executeFast(cmd Command, state State) error {
 	switch cmd.Kind {
-	case "pointer-start", "pointer-move", "pointer-abs", "pointer-click", "pointer-scroll", "pointer-scroll-end", "pointer-drag-start", "pointer-drag-end":
+	case "pointer-start", "pointer-move", "pointer-abs", "pointer-click", "pointer-scroll", "pointer-scroll-end", "pointer-drag-start", "pointer-drag-end", "pointer-lock-display":
 		if cmd.Kind == "pointer-start" {
 			// Only activate Living Room when it's in the foreground (never steal focus when hidden or in Chrome).
 			if !state.Hidden && state.Screen != "external" && !mygo.App.IsActive() {

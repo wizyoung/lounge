@@ -1360,6 +1360,13 @@ final class RemoteClient: ObservableObject {
         sendCommand(RemoteCommand(kind: "pointer-warp-display"))
     }
 
+    /// Locks Mac cursor movement, clicks, and scrolling strictly onto the display currently viewed
+    /// in Screen Share (and immediately warps the cursor onto it if it was on another monitor).
+    /// Pass 0 when closing Screen Share to unlock free multi-display movement.
+    func setLockedPointerDisplay(_ displayID: Int) {
+        sendCommand(RemoteCommand(kind: "pointer-lock-display", value: "\(max(0, displayID))"))
+    }
+
     /// Streams Unicode text (English, Chinese, Emoji, URLs) to whichever macOS app currently has focus.
     func sendTypeText(_ text: String, submit: Bool = false, directKeys: Bool = false) {
         sendCommand(RemoteCommand(

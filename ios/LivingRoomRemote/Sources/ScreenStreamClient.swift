@@ -408,6 +408,9 @@ final class ScreenStreamClient: ObservableObject {
     func switchDisplay(_ displayID: Int) {
         guard displayID != activeDisplayID || virtualDisplayRequested || virtualDisplayActive else { return }
         activeDisplayID = displayID
+        if let known = displays.first(where: { $0.id == displayID }), known.width > 10, known.height > 10 {
+            displayFrame = CGRect(x: known.x, y: known.y, width: Double(known.width), height: Double(known.height))
+        }
         virtualDisplayRequested = false
         virtualDisplayActive = false
         virtualDisplayID = 0

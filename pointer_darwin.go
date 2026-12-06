@@ -45,8 +45,9 @@ type PointerTelemetry struct {
 	AvgTxGapMs   float64 `json:"avgTxGapMs"`
 	MaxTxGapMs   float64 `json:"maxTxGapMs"`
 	AvgEmitUs    float64 `json:"avgEmitUs"`
-	DrainDiv     float64 `json:"drainDiv"`
-	SmoothMode   string  `json:"smoothMode"`
+	DrainDiv        float64 `json:"drainDiv"`
+	SmoothMode      string  `json:"smoothMode"`
+	LockedDisplayID uint32  `json:"lockedDisplayId"`
 }
 
 var quartz struct {
@@ -71,6 +72,7 @@ var quartz struct {
 	getOnlineDisplays func(uint32, *uint32, *uint32) int32
 	displayBounds     func(uint32) cgRect
 	showCursor        func(uint32) int32
+	warpCursor        func(cursorPoint) int32
 	postPreflight  func() bool
 	release        func(uintptr)
 	setThreadQoS   func(uint32, int32) int32
@@ -91,9 +93,10 @@ type machTimebaseInfo struct {
 // only when genuine WAN/5G Tailscale bursts clump packets (configurable via smoothMode: auto/off/on),
 // plus native Magic Trackpad scroll momentum.
 var smoothPointer struct {
-	mu          sync.Mutex
-	smoothMode  string
-	curX        float64
+	mu              sync.Mutex
+	smoothMode      string
+	lockedDisplayID uint32
+	curX            float64
 	curY        float64
 	pendingDX   float64
 	pendingDY   float64
@@ -213,6 +216,9 @@ func loadPointer() error {
 		}
 		if addr, err := purego.Dlsym(cg, "CGDisplayBounds"); err == nil {
 			purego.RegisterFunc(&quartz.displayBounds, addr)
+		}
+		if addr, err := purego.Dlsym(cg, "CGWarpMouseCursorPosition"); err == nil {
+			purego.RegisterFunc(&quartz.warpCursor, addr)
 		}
 		if libSys, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_LAZY); err == nil {
 			if addr, err := purego.Dlsym(libSys, "pthread_set_qos_class_self_np"); err == nil {
@@ -356,7 +362,7 @@ func flushPendingMoveLocked(bounds mygo.Rectangle) (cursorPoint, uint32, int64, 
 	if math.Abs(smoothPointer.pendingDX) <= 0.01 && math.Abs(smoothPointer.pendingDY) <= 0.01 {
 		return cursorPoint{}, 0, 0, 0, false
 	}
-	nextPt := clampToOnlineDisplays(cursorPoint{
+	nextPt := clampForPointerLocked(cursorPoint{
 		X: smoothPointer.curX + smoothPointer.pendingDX,
 		Y: smoothPointer.curY + smoothPointer.pendingDY,
 	}, bounds)
@@ -385,8 +391,9 @@ func getPointerTelemetry() PointerTelemetry {
 		RxCount:    smoothPointer.rxCount,
 		EmaRxGapMs: round1(smoothPointer.emaRxGapMs),
 		TxCount:    smoothPointer.txCount,
-		DrainDiv:   round1(currentDrainDivLocked()),
-		SmoothMode: getPointerSmoothModeLocked(),
+		DrainDiv:        round1(currentDrainDivLocked()),
+		SmoothMode:      getPointerSmoothModeLocked(),
+		LockedDisplayID: smoothPointer.lockedDisplayID,
 	}
 	if len(smoothPointer.rxGapsMs) > 0 {
 		sorted := append([]float64(nil), smoothPointer.rxGapsMs...)
@@ -499,6 +506,111 @@ func clampToDisplayRects(pt cursorPoint, rects []cgRect, fallback mygo.Rectangle
 
 func clampToOnlineDisplays(pt cursorPoint, fallback mygo.Rectangle) cursorPoint {
 	return clampToDisplayRects(pt, onlineDisplayBounds(), fallback)
+}
+
+func invalidateDisplayBoundsCache() {
+	displayBoundsCache.mu.Lock()
+	displayBoundsCache.fetched = time.Time{}
+	displayBoundsCache.mu.Unlock()
+}
+
+func pointInsideRect(pt cursorPoint, r cgRect) bool {
+	return r.Size.W > 1 && r.Size.H > 1 &&
+		pt.X >= r.Origin.X && pt.X < r.Origin.X+r.Size.W &&
+		pt.Y >= r.Origin.Y && pt.Y < r.Origin.Y+r.Size.H
+}
+
+func clampPointToRect(pt cursorPoint, r cgRect) cursorPoint {
+	minX := r.Origin.X
+	maxX := r.Origin.X + r.Size.W - 1
+	minY := r.Origin.Y
+	maxY := r.Origin.Y + r.Size.H - 1
+	return cursorPoint{
+		X: math.Max(minX, math.Min(maxX, pt.X)),
+		Y: math.Max(minY, math.Min(maxY, pt.Y)),
+	}
+}
+
+func lockedDisplayRectLocked() (cgRect, bool) {
+	id := smoothPointer.lockedDisplayID
+	if id == 0 || quartz.displayBounds == nil {
+		return cgRect{}, false
+	}
+	r := quartz.displayBounds(id)
+	if r.Size.W > 1 && r.Size.H > 1 {
+		return r, true
+	}
+	// Locked display went offline (e.g. unplugged HDMI or closed virtual display): auto-unlock cleanly.
+	smoothPointer.lockedDisplayID = 0
+	return cgRect{}, false
+}
+
+// clampForPointerLocked confines cursor movement strictly inside the currently viewed Screen Share
+// display whenever lockedDisplayID != 0, preventing trackpad swipes from accidentally leaking onto
+// another monitor (e.g. crossing y=0 into an overhead HDMI TV).
+func clampForPointerLocked(pt cursorPoint, fallback mygo.Rectangle) cursorPoint {
+	if r, ok := lockedDisplayRectLocked(); ok {
+		return clampPointToRect(pt, r)
+	}
+	return clampToOnlineDisplays(pt, fallback)
+}
+
+// snapCursorIntoLockedDisplayLocked guarantees that if the OS cursor is still sitting on another
+// monitor when an action targets the locked Screen Share display, it immediately relocates inside
+// the locked display before moving, clicking, or scrolling.
+func snapCursorIntoLockedDisplayLocked() (cursorPoint, bool) {
+	r, ok := lockedDisplayRectLocked()
+	if !ok {
+		return cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, false
+	}
+	cur := cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}
+	if pointInsideRect(cur, r) {
+		return cur, false
+	}
+	center := cursorPoint{
+		X: math.Round(r.Origin.X + r.Size.W/2),
+		Y: math.Round(r.Origin.Y + r.Size.H/2),
+	}
+	smoothPointer.curX = center.X
+	smoothPointer.curY = center.Y
+	smoothPointer.lastRoundX = center.X
+	smoothPointer.lastRoundY = center.Y
+	smoothPointer.pendingDX = 0
+	smoothPointer.pendingDY = 0
+	smoothPointer.initialized = true
+	return center, true
+}
+
+func clearLockedPointerDisplay() {
+	smoothPointer.mu.Lock()
+	smoothPointer.lockedDisplayID = 0
+	smoothPointer.mu.Unlock()
+}
+
+func warpCursorHard(pt cursorPoint, displayID uint32) {
+	if quartz.warpCursor != nil {
+		_ = quartz.warpCursor(pt)
+	}
+	if displayID != 0 && quartz.showCursor != nil {
+		quartz.showCursor(displayID)
+	}
+}
+
+func pointsOnDifferentDisplays(a, b cursorPoint) bool {
+	rects := onlineDisplayBounds()
+	if len(rects) < 2 {
+		return false
+	}
+	idxA, idxB := -1, -1
+	for i, r := range rects {
+		if idxA == -1 && pointInsideRect(a, r) {
+			idxA = i
+		}
+		if idxB == -1 && pointInsideRect(b, r) {
+			idxB = i
+		}
+	}
+	return idxA != -1 && idxB != -1 && idxA != idxB
 }
 
 func emitMouseEvent(pt cursorPoint, eventType uint32, button uint32, clickState int64, dx, dy int64) error {
@@ -652,7 +764,7 @@ func runSmoothLoop() {
 				smoothPointer.pendingDX -= stepX
 				smoothPointer.pendingDY -= stepY
 			}
-			nextPt := clampToOnlineDisplays(cursorPoint{
+			nextPt := clampForPointerLocked(cursorPoint{
 				X: smoothPointer.curX + stepX,
 				Y: smoothPointer.curY + stepY,
 			}, smoothPointer.bounds)
@@ -843,6 +955,7 @@ func warpCursorToNextDisplay(displays []DisplayInfo) (string, mygo.Rectangle, er
 	}
 
 	smoothPointer.mu.Lock()
+	smoothPointer.lockedDisplayID = 0
 	smoothPointer.curX = center.X
 	smoothPointer.curY = center.Y
 	smoothPointer.lastRoundX = math.Round(center.X)
@@ -896,6 +1009,62 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 	}
 
 	switch command.Kind {
+	case "pointer-lock-display":
+		rawID := strings.TrimSpace(command.Value)
+		invalidateDisplayBoundsCache()
+		if rawID == "" || rawID == "0" {
+			smoothPointer.mu.Lock()
+			smoothPointer.lockedDisplayID = 0
+			smoothPointer.mu.Unlock()
+			return nil
+		}
+		parsedID, err := strconv.ParseUint(rawID, 10, 32)
+		if err != nil {
+			return nil
+		}
+		targetID := uint32(parsedID)
+		if quartz.displayBounds == nil {
+			return nil
+		}
+		targetRect := quartz.displayBounds(targetID)
+		if targetRect.Size.W <= 1 || targetRect.Size.H <= 1 {
+			return nil
+		}
+		liveCur := currentCursorPoint()
+		needWarp := !pointInsideRect(liveCur, targetRect)
+		targetPt := liveCur
+		if needWarp {
+			targetPt = cursorPoint{
+				X: math.Round(targetRect.Origin.X + targetRect.Size.W/2),
+				Y: math.Round(targetRect.Origin.Y + targetRect.Size.H/2),
+			}
+		}
+		smoothPointer.mu.Lock()
+		smoothPointer.lockedDisplayID = targetID
+		if needWarp {
+			smoothPointer.curX = targetPt.X
+			smoothPointer.curY = targetPt.Y
+			smoothPointer.lastRoundX = targetPt.X
+			smoothPointer.lastRoundY = targetPt.Y
+			smoothPointer.pendingDX = 0
+			smoothPointer.pendingDY = 0
+			smoothPointer.scrollX = 0
+			smoothPointer.scrollY = 0
+			smoothPointer.scrollSteps = 0
+			smoothPointer.scrollVelX = 0
+			smoothPointer.scrollVelY = 0
+			smoothPointer.scrollState = 0
+			smoothPointer.scrollEndedFlag = false
+			smoothPointer.initialized = true
+			smoothPointer.lastActive = time.Now()
+		}
+		smoothPointer.mu.Unlock()
+		if needWarp {
+			warpCursorHard(targetPt, targetID)
+			_ = emitMouseEvent(targetPt, 5, 0, 0, 0, 0)
+		}
+		return nil
+
 	case "pointer-start":
 		center := cursorPoint{
 			X: float64(bounds.X) + float64(bounds.Width)/2,
@@ -928,6 +1097,8 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		now := time.Now()
 		smoothPointer.mu.Lock()
 		syncCursorFromOSLocked()
+		warpPt, didSnap := snapCursorIntoLockedDisplayLocked()
+		lockedID := smoothPointer.lockedDisplayID
 		smoothPointer.rxCount++
 		if !smoothPointer.lastRxTime.IsZero() {
 			if now.Sub(smoothPointer.lastRxTime) > 3*time.Second {
@@ -972,11 +1143,14 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			if needStart {
 				go runSmoothLoop()
 			}
+			if didSnap {
+				warpCursorHard(warpPt, lockedID)
+			}
 			return nil
 		}
 
 		// Clean LAN / USB / AWDL: ZERO-LAG direct 1:1 passthrough (~2ms total latency)
-		nextPt := clampToOnlineDisplays(cursorPoint{
+		nextPt := clampForPointerLocked(cursorPoint{
 			X: smoothPointer.curX + command.DX,
 			Y: smoothPointer.curY + command.DY,
 		}, bounds)
@@ -992,6 +1166,9 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		smoothPointer.lastActive = now
 		smoothPointer.mu.Unlock()
 
+		if didSnap {
+			warpCursorHard(nextPt, lockedID)
+		}
 		evType := uint32(5) // kCGEventMouseMoved
 		if isDragging {
 			evType = 6 // kCGEventLeftMouseDragged
@@ -1002,6 +1179,8 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		now := time.Now()
 		smoothPointer.mu.Lock()
 		syncCursorFromOSLocked()
+		warpPt, didSnap := snapCursorIntoLockedDisplayLocked()
+		lockedID := smoothPointer.lockedDisplayID
 		smoothPointer.bounds = bounds
 		smoothPointer.scrollX += command.DX
 		smoothPointer.scrollY += command.DY
@@ -1015,6 +1194,10 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		}
 		smoothPointer.mu.Unlock()
 
+		if didSnap {
+			warpCursorHard(warpPt, lockedID)
+			_ = emitMouseEvent(warpPt, 5, 0, 0, 0, 0)
+		}
 		if needStart {
 			go runSmoothLoop()
 		}
@@ -1031,8 +1214,10 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 	case "pointer-drag-start":
 		smoothPointer.mu.Lock()
 		syncCursorFromOSLocked()
+		_, didSnap := snapCursorIntoLockedDisplayLocked()
+		lockedID := smoothPointer.lockedDisplayID
 		fPt, fType, fDX, fDY, flushed := flushPendingMoveLocked(bounds)
-		pt := clampToOnlineDisplays(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
+		pt := clampForPointerLocked(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
 		smoothPointer.curX = pt.X
 		smoothPointer.curY = pt.Y
 		smoothPointer.lastRoundX = math.Round(pt.X)
@@ -1041,7 +1226,11 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		smoothPointer.bounds = bounds
 		smoothPointer.lastActive = time.Now()
 		smoothPointer.mu.Unlock()
-		if flushed {
+		if didSnap {
+			warpCursorHard(pt, lockedID)
+			_ = emitMouseEvent(pt, 5, 0, 0, 0, 0)
+			time.Sleep(12 * time.Millisecond)
+		} else if flushed {
 			_ = emitMouseEvent(fPt, fType, 0, 0, fDX, fDY)
 		}
 		return emitMouseEvent(pt, 1, 0, 1, 0, 0) // kCGEventLeftMouseDown
@@ -1050,7 +1239,7 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		smoothPointer.mu.Lock()
 		wasDragging := smoothPointer.dragging
 		fPt, fType, fDX, fDY, flushed := flushPendingMoveLocked(bounds)
-		pt := clampToOnlineDisplays(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
+		pt := clampForPointerLocked(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
 		smoothPointer.curX = pt.X
 		smoothPointer.curY = pt.Y
 		smoothPointer.dragging = false
@@ -1068,9 +1257,12 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		if math.IsNaN(command.DX) || math.IsNaN(command.DY) || math.IsInf(command.DX, 0) || math.IsInf(command.DY, 0) {
 			return nil
 		}
-		pt := cursorPoint{X: command.DX, Y: command.DY}
+		rawPt := cursorPoint{X: command.DX, Y: command.DY}
 		now := time.Now()
 		smoothPointer.mu.Lock()
+		liveCur := currentCursorPoint()
+		pt := clampForPointerLocked(rawPt, bounds)
+		lockedID := smoothPointer.lockedDisplayID
 		origX, origY := smoothPointer.curX, smoothPointer.curY
 		smoothPointer.curX = pt.X
 		smoothPointer.curY = pt.Y
@@ -1113,21 +1305,37 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		smoothPointer.mu.Unlock()
 
 		pt = cursorPoint{X: newRoundX, Y: newRoundY}
+		crossDisplay := pointsOnDifferentDisplays(liveCur, pt)
 		switch command.Value {
 		case "", "move":
+			if crossDisplay {
+				warpCursorHard(pt, lockedID)
+			}
 			evType := uint32(5) // kCGEventMouseMoved
 			if isDragging {
 				evType = 6 // kCGEventLeftMouseDragged
 			}
 			return emitMouseEvent(pt, evType, 0, 0, moveDX, moveDY)
 		case "drag-start":
+			if crossDisplay {
+				warpCursorHard(pt, lockedID)
+			}
 			_ = emitMouseEvent(pt, 5, 0, 0, moveDX, moveDY)
+			if crossDisplay {
+				time.Sleep(12 * time.Millisecond)
+			}
 			return emitMouseEvent(pt, 1, 0, clickState, 0, 0)
 		case "drag-end":
 			_ = emitMouseEvent(pt, 6, 0, 0, moveDX, moveDY)
 			return emitMouseEvent(pt, 2, 0, clickState, 0, 0)
 		case "double":
+			if crossDisplay {
+				warpCursorHard(pt, lockedID)
+			}
 			_ = emitMouseEvent(pt, 5, 0, 0, moveDX, moveDY)
+			if crossDisplay {
+				time.Sleep(12 * time.Millisecond)
+			}
 			if err := emitMouseEvent(pt, 1, 0, 1, 0, 0); err != nil {
 				return err
 			}
@@ -1142,14 +1350,26 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			time.Sleep(18 * time.Millisecond)
 			return emitMouseEvent(pt, 2, 0, 2, 0, 0)
 		case "right":
+			if crossDisplay {
+				warpCursorHard(pt, lockedID)
+			}
 			_ = emitMouseEvent(pt, 5, 0, 0, moveDX, moveDY)
+			if crossDisplay {
+				time.Sleep(12 * time.Millisecond)
+			}
 			if err := emitMouseEvent(pt, 3, 1, 1, 0, 0); err != nil {
 				return err
 			}
 			time.Sleep(24 * time.Millisecond)
 			return emitMouseEvent(pt, 4, 1, 1, 0, 0)
 		default: // "left"
+			if crossDisplay {
+				warpCursorHard(pt, lockedID)
+			}
 			_ = emitMouseEvent(pt, 5, 0, 0, moveDX, moveDY)
+			if crossDisplay {
+				time.Sleep(12 * time.Millisecond)
+			}
 			clickTracker.mu.Lock()
 			dist := math.Hypot(pt.X-clickTracker.lastPt.X, pt.Y-clickTracker.lastPt.Y)
 			if clickTracker.lastBtn == "left" && now.Sub(clickTracker.lastTime) < 420*time.Millisecond && dist < 24 {
@@ -1175,17 +1395,23 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 	case "pointer-click":
 		smoothPointer.mu.Lock()
 		syncCursorFromOSLocked()
+		_, didSnap := snapCursorIntoLockedDisplayLocked()
+		lockedID := smoothPointer.lockedDisplayID
 		fPt, fType, fDX, fDY, flushed := flushPendingMoveLocked(bounds)
 		wasDragging := smoothPointer.dragging
 		smoothPointer.dragging = false
-		pt := clampToOnlineDisplays(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
+		pt := clampForPointerLocked(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
 		smoothPointer.curX = pt.X
 		smoothPointer.curY = pt.Y
 		smoothPointer.scrollVelX = 0
 		smoothPointer.scrollVelY = 0
 		smoothPointer.lastActive = time.Now()
 		smoothPointer.mu.Unlock()
-		if flushed {
+		if didSnap {
+			warpCursorHard(pt, lockedID)
+			_ = emitMouseEvent(pt, 5, 0, 0, 0, 0)
+			time.Sleep(12 * time.Millisecond)
+		} else if flushed {
 			_ = emitMouseEvent(fPt, fType, 0, 0, fDX, fDY)
 		}
 		if wasDragging {

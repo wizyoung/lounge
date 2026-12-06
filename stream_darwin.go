@@ -538,6 +538,7 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 		closeOnce.Do(func() {
 			close(done)
 			setHoldsMute(false)
+			clearLockedPointerDisplay()
 			stdinMu.Lock()
 			_, _ = stdin.Write([]byte("{\"cmd\":\"stop\"}\n"))
 			_ = stdin.Close()

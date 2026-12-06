@@ -153,16 +153,35 @@ struct ScreenShareView: View {
             appPollTask = nil
             inlineKeyboardActive = false
             clearStickyModifiers()
+            client.setLockedPointerDisplay(0)
             stream.stop()
             #if !targetEnvironment(macCatalyst)
             UIApplication.shared.isIdleTimerDisabled = false
             OrientationLock.shared.lockPortrait()
             #endif
         }
+        .onChange(of: stream.activeDisplayID) { _, newID in
+            if newID > 0 {
+                client.setLockedPointerDisplay(newID)
+            }
+        }
+        .onChange(of: stream.status) { _, newStatus in
+            if case .streaming = newStatus, stream.activeDisplayID > 0 {
+                client.setLockedPointerDisplay(stream.activeDisplayID)
+            }
+        }
+        .onChange(of: controlMode) { _, _ in
+            if stream.activeDisplayID > 0 {
+                client.setLockedPointerDisplay(stream.activeDisplayID)
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 client.handleForegroundResume()
                 stream.handleForegroundResume()
+                if stream.activeDisplayID > 0 {
+                    client.setLockedPointerDisplay(stream.activeDisplayID)
+                }
                 Task { await client.fetchRunningApps() }
             } else if phase == .background {
                 client.handleBackgroundTransition()
@@ -2288,6 +2307,14 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             }
         }
 
+        func handleTwoFingerScrollBegan(midpointInContainer: CGPoint) {
+            guard parent.controlMode == .directTouch, let container else { return }
+            let ptInVideo = container.convert(midpointInContainer, to: container.videoView)
+            if let mac = macPoint(fromVideoPoint: ptInVideo) {
+                parent.client.sendPointerAbsHover(x: Double(mac.x), y: Double(mac.y))
+            }
+        }
+
         func handleTwoFingerPinchBegan(midpointInContainer: CGPoint) {
             guard let container else { return }
             let sv = container.scrollView
@@ -2908,6 +2935,9 @@ final class ScreenZoomContainerView: UIView {
         let twoSmart = ScreenTwoFingerGestureRecognizer()
         twoSmart.cancelsTouchesInView = false
         twoSmart.delegate = target
+        twoSmart.onScrollBegan = { [weak target] mid in
+            target?.handleTwoFingerScrollBegan(midpointInContainer: mid)
+        }
         twoSmart.onScroll = { [weak target] dx, dy in
             target?.parent.client.sendPointerScroll(dx: dx, dy: dy)
         }
@@ -3205,6 +3235,7 @@ final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
 /// - Intentional finger spread / pinch (>= 22pt distance change exceeding parallel motion)
 ///   smoothly zooms the local viewport without false-triggering during vertical scrolling.
 final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
+    var onScrollBegan: ((CGPoint) -> Void)?
     var onScroll: ((Double, Double) -> Void)?
     var onScrollEnd: (() -> Void)?
     var onPinchBegan: ((CGPoint) -> Void)?
@@ -3291,6 +3322,7 @@ final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
             } else if totalPan >= 5.5 {
                 mode = .scroll
                 state = .began
+                onScrollBegan?(m.mid)
                 let dx = Double(m.mid.x - lastMid.x)
                 let dy = Double(m.mid.y - lastMid.y)
                 lastMid = m.mid

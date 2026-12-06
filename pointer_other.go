@@ -20,8 +20,9 @@ type PointerTelemetry struct {
 	AvgTxGapMs float64 `json:"avgTxGapMs"`
 	MaxTxGapMs float64 `json:"maxTxGapMs"`
 	AvgEmitUs  float64 `json:"avgEmitUs"`
-	DrainDiv   float64 `json:"drainDiv"`
-	SmoothMode string  `json:"smoothMode"`
+	DrainDiv        float64 `json:"drainDiv"`
+	SmoothMode      string  `json:"smoothMode"`
+	LockedDisplayID uint32  `json:"lockedDisplayId"`
 }
 
 const (
@@ -36,6 +37,8 @@ func currentCursorPoint() cursorPoint { return cursorPoint{} }
 func getPointerTelemetry() PointerTelemetry { return PointerTelemetry{SmoothMode: "auto"} }
 
 func setPointerSmoothMode(mode string) string { return normalizePointerSmoothMode(mode) }
+
+func clearLockedPointerDisplay() {}
 
 func postPointer(Command, mygo.Rectangle) error {
 	return errors.New("触控板遥控仅在 macOS 上可用")

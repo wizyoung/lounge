@@ -603,3 +603,30 @@ func TestRunningAppsAndClipboardAPI(t *testing.T) {
 		t.Fatalf("clipboard round-trip mismatch: got %q want %q", clipResp.Text, testPayload)
 	}
 }
+
+func TestPointerDisplayLockClamping(t *testing.T) {
+	builtIn := cgRect{Origin: cursorPoint{X: 0, Y: 0}, Size: cgSize{W: 1440, H: 900}}
+	tvAbove := cgRect{Origin: cursorPoint{X: -274, Y: -1080}, Size: cgSize{W: 1920, H: 1080}}
+
+	// Cursor currently on overhead HDMI TV must be detected as outside Built-in display
+	onTV := cursorPoint{X: -274, Y: -113}
+	if pointInsideRect(onTV, builtIn) {
+		t.Fatalf("expected HDMI TV point %+v to be outside built-in rect %+v", onTV, builtIn)
+	}
+	if !pointInsideRect(onTV, tvAbove) {
+		t.Fatalf("expected HDMI TV point %+v to be inside TV rect %+v", onTV, tvAbove)
+	}
+
+	// Swiping upward past y=0 while locked to Built-in display MUST clamp strictly inside Built-in (y >= 0),
+	// never leaking across y=0 onto the overhead HDMI TV!
+	clampedUp := clampPointToRect(cursorPoint{X: 720, Y: -200}, builtIn)
+	if clampedUp.Y < 0 || !pointInsideRect(clampedUp, builtIn) {
+		t.Fatalf("expected upward swipe clamped strictly inside built-in display, got %+v", clampedUp)
+	}
+
+	// Swiping downward past y=0 while locked to overhead HDMI TV MUST clamp strictly inside HDMI TV (y <= -1)!
+	clampedDown := clampPointToRect(cursorPoint{X: 686, Y: 300}, tvAbove)
+	if clampedDown.Y >= 0 || !pointInsideRect(clampedDown, tvAbove) {
+		t.Fatalf("expected downward swipe clamped strictly inside TV display, got %+v", clampedDown)
+	}
+}

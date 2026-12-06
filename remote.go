@@ -533,6 +533,9 @@ func (rs *RemoteServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		remaining := len(rs.clients)
 		rs.mu.Unlock()
+		if remaining == 0 {
+			clearLockedPointerDisplay()
+		}
 		_ = conn.Close()
 		rs.controller.SetRemoteClients(remaining)
 	}()
