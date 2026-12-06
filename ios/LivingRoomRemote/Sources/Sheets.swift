@@ -199,14 +199,19 @@ struct ChannelsSheet: View {
     }
 }
 
-// MARK: - Connection, Multi-Mac Profiles & Surge Ponte Sheet
+// MARK: - Connection, Multi-Mac Profiles & Preferences Sheet (Modern Dark Obsidian UI)
 
 struct ConnectionSheet: View {
     @EnvironmentObject var client: RemoteClient
     @Environment(\.dismiss) private var dismiss
 
+    @AppStorage("lr.screenShareROIEnabled") private var roiResamplingEnabled: Bool = false
+    @AppStorage("lr.screenShareVirtualDisplayBeta") private var virtualDisplayBetaEnabled: Bool = false
+
     @State private var editingProfileID: String? = nil
     @State private var isAddingNew: Bool = false
+    @State private var showEditor: Bool = false
+    @State private var showAdvancedOptions: Bool = false
     @State private var nameInput: String = ""
     @State private var hostInputs: [String] = []
     @State private var newHostDraft: String = ""
@@ -216,10 +221,11 @@ struct ConnectionSheet: View {
     @State private var preferUDP: Bool = true
     @State private var autoDirect: Bool = true
     @State private var showScanner = false
+    @State private var pendingDeleteProfile: SavedMacProfile? = nil
 
     private var formHeaderText: String {
         if isAddingNew || client.profiles.isEmpty {
-            return "添加新设备"
+            return "添加新 Mac"
         }
         return "编辑设备配置"
     }
@@ -233,438 +239,927 @@ struct ConnectionSheet: View {
         return SavedMacProfile.normalizeHostList(raw)
     }
 
+    private var statusTint: Color {
+        if client.isManuallyDisconnected { return .white.opacity(0.45) }
+        if client.connected { return Color(hex: "#30d158") }
+        return Color(hex: "#ff9f0a")
+    }
+
+    private var smoothModeTitle: String {
+        switch client.state.pointerSmooth ?? "auto" {
+        case "off": return "关闭 · 1:1"
+        case "on": return "始终开启"
+        default: return "自动"
+        }
+    }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                if !client.profiles.isEmpty {
-                    Section {
-                        ForEach(client.profiles) { profile in
-                            let isCurrent = profile.id == client.activeProfileID
-                            HStack(spacing: 12) {
-                                Button {
-                                    Haptics.shared.click()
-                                    if !isCurrent {
-                                        client.switchProfile(profile)
-                                    }
-                                    loadProfileIntoForm(profile)
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        ZStack(alignment: .bottomTrailing) {
-                                            Image(systemName: "laptopcomputer")
-                                                .font(.title3)
-                                                .foregroundStyle(isCurrent ? Color(hex: "#32d74b") : .secondary)
-                                                .frame(width: 28)
-                                            if isCurrent && client.connected {
-                                                Circle()
-                                                    .fill(Color(hex: "#32d74b"))
-                                                    .frame(width: 8, height: 8)
-                                                    .overlay(Circle().strokeBorder(.black, lineWidth: 1))
-                                            }
-                                        }
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Text(profile.displayName)
-                                                    .font(.body.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                if isCurrent {
-                                                    let badgeLabel = client.isManuallyDisconnected
-                                                        ? "已断开"
-                                                        : (client.connected ? client.activeTransport.badgeText : "当前")
-                                                    let badgeTint: Color = client.isManuallyDisconnected
-                                                        ? .secondary
-                                                        : (client.connected ? Color(hex: "#32d74b") : .orange)
-                                                    Text(badgeLabel)
-                                                        .font(.caption2.weight(.semibold))
-                                                        .foregroundStyle(badgeTint)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(
-                                                            badgeTint.opacity(0.16),
-                                                            in: Capsule()
-                                                        )
-                                                }
-                                            }
-                                            Text(profile.subtitle)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
+        ZStack {
+            Color(hex: "#0b0d14")
+                .ignoresSafeArea()
 
-                                Button {
-                                    Haptics.shared.tap()
-                                    loadProfileIntoForm(profile)
-                                } label: {
-                                    Image(systemName: editingProfileID == profile.id && !isAddingNew ? "pencil.circle.fill" : "pencil.circle")
-                                        .font(.title3)
-                                        .foregroundStyle(editingProfileID == profile.id && !isAddingNew ? Color.accentColor : .secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("编辑 \(profile.displayName)")
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    let wasEditing = editingProfileID == profile.id
-                                    client.deleteProfile(id: profile.id)
-                                    if wasEditing {
-                                        if let next = client.activeProfile {
-                                            loadProfileIntoForm(next)
-                                        } else {
-                                            beginAddingNew()
-                                        }
-                                    }
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                            .contextMenu {
-                                if !isCurrent {
-                                    Button {
-                                        client.switchProfile(profile)
-                                        dismiss()
-                                    } label: {
-                                        Label("切换到此 Mac", systemImage: "arrow.left.arrow.right")
-                                    }
-                                }
-                                Button {
-                                    loadProfileIntoForm(profile)
-                                } label: {
-                                    Label("编辑配置", systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    client.deleteProfile(id: profile.id)
-                                    if let next = client.activeProfile {
-                                        loadProfileIntoForm(next)
-                                    } else {
-                                        beginAddingNew()
-                                    }
-                                } label: {
-                                    Label("移除设备", systemImage: "trash")
-                                }
-                            }
-                        }
-
-                        Button {
-                            Haptics.shared.tap()
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    sheetHeader
+                    liveStatusCard
+                    if !client.profiles.isEmpty {
+                        devicesSection
+                    }
+                    pairingActionsRow
+                    if !client.discovered.isEmpty {
+                        bonjourSection
+                    }
+                    if showEditor || isAddingNew || client.profiles.isEmpty {
+                        editorCard
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                    advancedPreferencesSection
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 32)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            if let cur = client.activeProfile {
+                loadProfileIntoForm(cur)
+                showEditor = false
+            } else {
+                isAddingNew = true
+                showEditor = true
+                editingProfileID = nil
+                nameInput = ""
+                hostInputs = client.configuredHosts
+                newHostDraft = ""
+                tcpPortInput = String(client.tcpPort)
+                udpPortInput = String(client.udpPort)
+                tokenInput = client.token
+                preferUDP = client.preferUDP
+                autoDirect = client.autoDirectTransport
+            }
+            client.startBonjourDiscovery()
+        }
+        .confirmationDialog(
+            "确定移除「\(pendingDeleteProfile?.displayName ?? "")」吗？",
+            isPresented: Binding(
+                get: { pendingDeleteProfile != nil },
+                set: { if !$0 { pendingDeleteProfile = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("移除此 Mac", role: .destructive) {
+                if let target = pendingDeleteProfile {
+                    let wasEditing = editingProfileID == target.id
+                    client.deleteProfile(id: target.id)
+                    if wasEditing {
+                        if let next = client.activeProfile {
+                            loadProfileIntoForm(next)
+                        } else {
                             beginAddingNew()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "plus.circle.fill")
-                                    .foregroundStyle(Color(hex: "#32d74b"))
-                                Text("添加新 Mac 设备")
-                                    .font(.subheadline.weight(.semibold))
-                            }
                         }
-                    } header: {
-                        Text("我的 Mac 设备（点击一键切换）")
-                    } footer: {
-                        Text("支持保存多台 Mac，每台独立保存主机地址、访问令牌与锁屏解锁密码。")
                     }
                 }
+                pendingDeleteProfile = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteProfile = nil }
+        }
+        #if !targetEnvironment(macCatalyst)
+        .sheet(isPresented: $showScanner) {
+            QRScannerSheet { code in
+                if client.applyPairingURL(code, addAsNew: isAddingNew) {
+                    if let cur = client.activeProfile {
+                        loadProfileIntoForm(cur)
+                    }
+                    dismiss()
+                } else {
+                    client.showToast("无法识别此二维码")
+                    Haptics.shared.error()
+                }
+            }
+        }
+        #endif
+    }
 
-                Section {
-                    #if !targetEnvironment(macCatalyst)
-                    Button {
+    // MARK: - Modern Header
+
+    private var sheetHeader: some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("设备与设置")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.white)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusTint)
+                        .frame(width: 6, height: 6)
+                    Text(client.isManuallyDisconnected ? "已手动断开" : (client.connected ? client.activeTransport.badgeText : "未连接"))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            Spacer()
+            Button {
+                Haptics.shared.tap()
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .frame(width: 32, height: 32)
+                    .background(Color.white.opacity(0.11), in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.top, 4)
+    }
+
+    // MARK: - Live Connection Status Card
+
+    @ViewBuilder
+    private var liveStatusCard: some View {
+        if client.isManuallyDisconnected {
+            glassCard {
+                HStack(spacing: 12) {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已断开「\(client.activeDeviceDisplayName)」")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text("点击右侧按钮随时恢复连接")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                    Spacer()
+                    Button("重连") {
                         Haptics.shared.click()
-                        showScanner = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.title3)
-                                .foregroundStyle(.tint)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(isAddingNew ? "扫码添加新 Mac" : "扫描电视二维码自动配对")
-                                    .font(.body.weight(.semibold))
-                                Text("一次性填入 IP、固定端口与访问令牌（不同令牌自动新增设备）")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 4)
+                        client.resumeConnection()
                     }
-                    #endif
-
-                    Button {
-                        Haptics.shared.tap()
-                        pastePairingURL()
-                    } label: {
-                        HStack {
-                            Image(systemName: "doc.on.clipboard")
-                                .font(.title3)
-                                .foregroundStyle(Color(hex: "#32d74b"))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("从剪贴板粘贴配对链接")
-                                    .font(.body.weight(.semibold))
-                                Text("复制另一台 Mac 的配对地址 http://...:47831/remote#令牌 即可一键填入")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 3)
-                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(hex: "#30d158"), in: Capsule())
                 }
-
-                if !client.discovered.isEmpty {
-                    Section("局域网发现的 Mac（Bonjour）") {
-                        ForEach(client.discovered) { mac in
-                            Button {
-                                Haptics.shared.tap()
-                                client.resolveDiscovered(mac) { ipStr, portInt in
-                                    appendAddress(ipStr)
-                                    tcpPortInput = String(portInt)
-                                    if nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingNew {
-                                        nameInput = mac.name
-                                    }
-                                    Haptics.shared.success()
-                                }
-                            } label: {
-                                HStack {
-                                    Image(systemName: "desktopcomputer")
-                                        .foregroundStyle(.green)
-                                    Text(mac.name)
-                                    Spacer()
-                                    Text("点击填入")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section {
-                    HStack {
-                        Text("设备名称")
-                            .frame(width: 84, alignment: .leading)
-                        TextField("例如 客厅 MacBook（留空自动获取）", text: $nameInput)
-                    }
-                    HStack {
-                        Text("访问令牌")
-                            .frame(width: 84, alignment: .leading)
-                        TextField("扫码获取或从 Mac 配置复制", text: $tokenInput)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                    HStack {
-                        Text("TCP 端口")
-                            .frame(width: 84, alignment: .leading)
-                        TextField("47831", text: $tcpPortInput)
-                            .keyboardType(.numberPad)
-                    }
-                    HStack {
-                        Text("UDP 端口")
-                            .frame(width: 84, alignment: .leading)
-                        TextField("47832", text: $udpPortInput)
-                            .keyboardType(.numberPad)
-                    }
-                    Toggle("自动优选直连（USB / AWDL 隔空）", isOn: $autoDirect)
-                    Toggle("UDP 120Hz 极速指针通道", isOn: $preferUDP)
-                } header: {
-                    Text(formHeaderText)
-                }
-
-                Section {
-                    ForEach(Array(hostInputs.enumerated()), id: \.offset) { idx, addr in
-                        let isLiveAddr = !isAddingNew
-                            && editingProfileID == client.activeProfileID
-                            && client.connected
-                            && !client.activeHost.isEmpty
-                            && RemoteClient.splitHostPort(addr, defaultPort: client.tcpPort).host.lowercased() == client.activeHost.lowercased()
-                        let tag = RemoteClient.addressKindTag(for: addr)
-                        HStack(spacing: 8) {
-                            if isLiveAddr {
-                                Circle()
-                                    .fill(Color(hex: "#32d74b"))
-                                    .frame(width: 7, height: 7)
-                            }
-                            Text(addr)
-                                .font(.subheadline.monospaced())
+            }
+        } else if client.connected {
+            glassCard(tint: Color(hex: "#30d158").opacity(0.08), border: Color(hex: "#30d158").opacity(0.26)) {
+                VStack(spacing: 10) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Color(hex: "#30d158"))
+                            .frame(width: 36, height: 36)
+                            .background(Color(hex: "#30d158").opacity(0.16), in: Circle())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(client.activeDeviceDisplayName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
                                 .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text(tag)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.08), in: Capsule())
-                            Button {
-                                Haptics.shared.tap()
-                                hostInputs.remove(at: idx)
-                            } label: {
-                                Image(systemName: "minus.circle.fill")
-                                    .foregroundStyle(.red.opacity(0.85))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("删除地址 \(addr)")
+                            Text(connectedStatusSummary)
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.68))
+                                .lineLimit(2)
                         }
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField("输入 IP / 域名（留空则仅用 AWDL / USB）", text: $newHostDraft)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .submitLabel(.done)
-                            .onSubmit {
-                                commitDraftHost()
-                            }
-                        Button("添加") {
-                            Haptics.shared.tap()
-                            commitDraftHost()
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .disabled(newHostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                } header: {
-                    Text("连接地址列表（可留空，支持多地址自动切换）")
-                } footer: {
-                    Text("若只想用隔空直连（AWDL）或 USB，地址列表可直接留空（填好访问令牌并开启上方「自动优选直连」即可）。也可添加多个地址（如 192.168.x.x、100.x.x.x、your-mac.sgponte），自动按 USB > 真局域网 > AWDL 隔空 > Tailscale > Surge Ponte 顺位连接。")
-                }
-
-                if client.isManuallyDisconnected {
-                    Section {
-                        HStack(spacing: 8) {
-                            Label("已手动断开「\(client.activeDeviceDisplayName)」", systemImage: "wifi.slash")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("重新连接") {
-                                Haptics.shared.click()
-                                client.resumeConnection()
-                            }
-                            .font(.caption.weight(.semibold))
-                        }
-                    }
-                } else if let err = client.lastError, !client.connected {
-                    Section {
-                        Label(err, systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                        Button("暂时停止重连（断开）", role: .destructive) {
+                        Spacer(minLength: 4)
+                        Button("断开") {
                             Haptics.shared.tap()
                             client.pauseConnection()
                         }
-                        .font(.footnote)
-                    } header: {
-                        Text("连接诊断")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(hex: "#ff6961"))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color(hex: "#ff453a").opacity(0.16), in: Capsule())
                     }
-                } else if client.connected {
-                    Section {
-                        HStack(spacing: 8) {
-                            Label(
-                                connectedStatusSummary,
-                                systemImage: "checkmark.circle.fill"
-                            )
-                            .font(.footnote)
-                            .foregroundStyle(Color(hex: "#32d74b"))
-                            Spacer()
-                            Button("断开", role: .destructive) {
-                                Haptics.shared.tap()
-                                client.pauseConnection()
-                            }
-                            .font(.caption.weight(.semibold))
-                        }
 
-                        if client.clamshellKeepaliveActive {
-                            HStack(spacing: 8) {
-                                Label("合盖防重锁保活中（零画面流量 · 共享模式）", systemImage: "laptopcomputer")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button("释放") {
-                                    Haptics.shared.tap()
-                                    client.releaseClamshellKeepalive()
-                                }
-                                .font(.caption.weight(.semibold))
+                    if client.clamshellKeepaliveActive {
+                        Divider().overlay(Color.white.opacity(0.08))
+                        HStack(spacing: 8) {
+                            Image(systemName: "laptopcomputer")
+                                .font(.caption)
+                                .foregroundStyle(Color(hex: "#64d2ff"))
+                            Text("合盖防重锁保活中（零画面流量）")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.7))
+                            Spacer()
+                            Button("释放") {
+                                Haptics.shared.tap()
+                                client.releaseClamshellKeepalive()
                             }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color(hex: "#64d2ff"))
                         }
                     }
                 }
-
-                Section {
-                    Button {
-                        saveAndConnect()
-                    } label: {
-                        Text(isAddingNew ? "添加并连接此 Mac" : "保存并连接")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity, alignment: .center)
+            }
+        } else if let err = client.lastError {
+            glassCard(tint: Color(hex: "#ff9f0a").opacity(0.10), border: Color(hex: "#ff9f0a").opacity(0.32)) {
+                HStack(spacing: 11) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(Color(hex: "#ff9f0a"))
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.88))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("停止") {
+                        Haptics.shared.tap()
+                        client.pauseConnection()
                     }
-                    .disabled((effectiveHostList.isEmpty && !autoDirect) || tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color(hex: "#ff9f0a"))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(hex: "#ff9f0a").opacity(0.16), in: Capsule())
+                }
+            }
+        }
+    }
 
-                    if isAddingNew && !client.profiles.isEmpty {
-                        Button("取消添加") {
+    // MARK: - Saved Mac Devices List
+
+    private var devicesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("我的 Mac 设备")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.48))
+                    .padding(.leading, 4)
+                Spacer()
+                Button {
+                    Haptics.shared.tap()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        beginAddingNew()
+                        showEditor = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("添加 Mac")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(Color(hex: "#30d158"))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(hex: "#30d158").opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(client.profiles.enumerated()), id: \.element.id) { idx, profile in
+                    let isCurrent = profile.id == client.activeProfileID
+                    let isEditingThis = showEditor && !isAddingNew && editingProfileID == profile.id
+                    HStack(spacing: 12) {
+                        Button {
+                            Haptics.shared.click()
+                            if !isCurrent {
+                                client.switchProfile(profile)
+                            } else if client.isManuallyDisconnected {
+                                client.resumeConnection()
+                            }
+                            loadProfileIntoForm(profile)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack(alignment: .bottomTrailing) {
+                                    Image(systemName: "laptopcomputer")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(isCurrent ? Color(hex: "#30d158") : .white.opacity(0.7))
+                                        .frame(width: 38, height: 38)
+                                        .background(
+                                            isCurrent ? Color(hex: "#30d158").opacity(0.16) : Color.white.opacity(0.08),
+                                            in: Circle()
+                                        )
+                                    if isCurrent && client.connected {
+                                        Circle()
+                                            .fill(Color(hex: "#30d158"))
+                                            .frame(width: 9, height: 9)
+                                            .overlay(Circle().strokeBorder(Color(hex: "#0b0d14"), lineWidth: 1.5))
+                                    }
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(profile.displayName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        if isCurrent {
+                                            let badgeLabel = client.isManuallyDisconnected
+                                                ? "已断开"
+                                                : (client.connected ? client.activeTransport.badgeText : "当前")
+                                            let badgeTint: Color = client.isManuallyDisconnected
+                                                ? .white.opacity(0.48)
+                                                : (client.connected ? Color(hex: "#30d158") : Color(hex: "#ff9f0a"))
+                                            Text(badgeLabel)
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(badgeTint)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(badgeTint.opacity(0.16), in: Capsule())
+                                        }
+                                    }
+                                    Text(profile.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.5))
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.shared.tap()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                if isEditingThis {
+                                    showEditor = false
+                                } else {
+                                    loadProfileIntoForm(profile)
+                                    showEditor = true
+                                }
+                            }
+                        } label: {
+                            Image(systemName: isEditingThis ? "chevron.up" : "slider.horizontal.3")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(isEditingThis ? .black : .white.opacity(0.75))
+                                .frame(width: 30, height: 30)
+                                .background(
+                                    isEditingThis ? Color.white : Color.white.opacity(0.09),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("编辑 \(profile.displayName)")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .contextMenu {
+                        if !isCurrent {
+                            Button {
+                                client.switchProfile(profile)
+                                dismiss()
+                            } label: {
+                                Label("切换到此 Mac", systemImage: "arrow.left.arrow.right")
+                            }
+                        }
+                        Button {
+                            withAnimation {
+                                loadProfileIntoForm(profile)
+                                showEditor = true
+                            }
+                        } label: {
+                            Label("编辑配置", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            pendingDeleteProfile = profile
+                        } label: {
+                            Label("移除设备", systemImage: "trash")
+                        }
+                    }
+
+                    if idx < client.profiles.count - 1 {
+                        Divider()
+                            .overlay(Color.white.opacity(0.08))
+                            .padding(.leading, 64)
+                    }
+                }
+            }
+            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+            )
+        }
+    }
+
+    // MARK: - Quick Pairing Strip
+
+    private var pairingActionsRow: some View {
+        HStack(spacing: 11) {
+            #if !targetEnvironment(macCatalyst)
+            Button {
+                Haptics.shared.click()
+                showScanner = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(hex: "#5e9eff"))
+                        .frame(width: 34, height: 34)
+                        .background(Color(hex: "#5e9eff").opacity(0.16), in: Circle())
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("扫码配对")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Text("自动填入令牌")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity)
+                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            #endif
+
+            Button {
+                Haptics.shared.tap()
+                pastePairingURL()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(hex: "#30d158"))
+                        .frame(width: 34, height: 34)
+                        .background(Color(hex: "#30d158").opacity(0.16), in: Circle())
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("粘贴配对链接")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Text("剪贴板一键填入")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity)
+                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - Bonjour Discovered Macs
+
+    private var bonjourSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("局域网发现的 Mac")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.48))
+                .padding(.leading, 4)
+
+            VStack(spacing: 0) {
+                ForEach(Array(client.discovered.enumerated()), id: \.element.id) { idx, mac in
+                    Button {
+                        Haptics.shared.tap()
+                        client.resolveDiscovered(mac) { ipStr, portInt in
+                            appendAddress(ipStr)
+                            tcpPortInput = String(portInt)
+                            if nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingNew {
+                                nameInput = mac.name
+                            }
+                            withAnimation { showEditor = true }
+                            Haptics.shared.success()
+                        }
+                    } label: {
+                        HStack(spacing: 11) {
+                            Image(systemName: "bonjour")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(hex: "#30d158"))
+                                .frame(width: 28)
+                            Text(mac.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text("填入地址")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color(hex: "#30d158"))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color(hex: "#30d158").opacity(0.14), in: Capsule())
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < client.discovered.count - 1 {
+                        Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 52)
+                    }
+                }
+            }
+            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+            )
+        }
+    }
+
+    // MARK: - Sleek Device Profile Editor Card
+
+    private var editorCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(formHeaderText)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                if !isAddingNew, let editID = editingProfileID,
+                   let prof = client.profiles.first(where: { $0.id == editID }),
+                   client.profiles.count > 1 {
+                    Button {
+                        pendingDeleteProfile = prof
+                    } label: {
+                        Text("移除")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(hex: "#ff6961"))
+                    }
+                    .buttonStyle(.plain)
+                } else if isAddingNew && !client.profiles.isEmpty {
+                    Button("取消") {
+                        withAnimation {
                             if let cur = client.activeProfile ?? client.profiles.first {
                                 loadProfileIntoForm(cur)
                             }
+                            showEditor = false
                         }
-                        .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(spacing: 10) {
+                modernField(label: "设备名称", placeholder: "例如 客厅 MacBook（留空自动获取）", text: $nameInput)
+                modernField(label: "访问令牌", placeholder: "扫码获取或从 Mac 配置复制", text: $tokenInput, monospace: true)
+
+                HStack(spacing: 10) {
+                    modernField(label: "TCP 端口", placeholder: "47831", text: $tcpPortInput, keyboard: .numberPad, monospace: true)
+                    modernField(label: "UDP 端口", placeholder: "47832", text: $udpPortInput, keyboard: .numberPad, monospace: true)
+                }
+            }
+
+            // Addresses Chips + Add Row
+            VStack(alignment: .leading, spacing: 8) {
+                Text("连接地址（可留空仅用 AWDL / USB）")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.5))
+
+                if !hostInputs.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(Array(hostInputs.enumerated()), id: \.offset) { idx, addr in
+                            let isLiveAddr = !isAddingNew
+                                && editingProfileID == client.activeProfileID
+                                && client.connected
+                                && !client.activeHost.isEmpty
+                                && RemoteClient.splitHostPort(addr, defaultPort: client.tcpPort).host.lowercased() == client.activeHost.lowercased()
+                            let tag = RemoteClient.addressKindTag(for: addr)
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(isLiveAddr ? Color(hex: "#30d158") : Color.white.opacity(0.22))
+                                    .frame(width: 6, height: 6)
+                                Text(addr)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(tag)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.white.opacity(0.08), in: Capsule())
+                                Button {
+                                    Haptics.shared.tap()
+                                    hostInputs.remove(at: idx)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white.opacity(0.35))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
                     }
                 }
 
-                Section {
-                    Picker("指针平滑", selection: Binding(
-                        get: { client.state.pointerSmooth ?? "auto" },
-                        set: { next in
-                            Haptics.shared.tap()
-                            client.setPointerSmoothMode(next)
-                        }
-                    )) {
-                        Text("自动（推荐）").tag("auto")
-                        Text("关闭（原生 1:1）").tag("off")
-                        Text("始终开启").tag("on")
+                HStack(spacing: 8) {
+                    TextField("输入 IP / 域名（如 192.168.x.x、your-mac.sgponte）", text: $newHostDraft)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.white)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.done)
+                        .onSubmit { commitDraftHost() }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                        )
+
+                    Button {
+                        Haptics.shared.tap()
+                        commitDraftHost()
+                    } label: {
+                        Text("添加")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 10)
+                            .background(
+                                newHostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? Color.white.opacity(0.25) : Color.white,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
                     }
-                    .pickerStyle(.menu)
-                } header: {
-                    Text("触控板高级选项")
-                } footer: {
-                    Text("默认「自动」在局域网与隔空直连下保持 0 延迟 1:1 跟手，仅在 5G / 外网突发卡顿时平滑过渡。")
+                    .buttonStyle(.plain)
+                    .disabled(newHostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+
+                Text("支持多地址自动优选：USB > 局域网 > AWDL 隔空 > Tailscale > Surge Ponte。")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.42))
             }
-            .navigationTitle("管理设备")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-            .onAppear {
-                if let cur = client.activeProfile {
-                    loadProfileIntoForm(cur)
-                } else {
-                    isAddingNew = true
-                    editingProfileID = nil
-                    nameInput = ""
-                    hostInputs = client.configuredHosts
-                    newHostDraft = ""
-                    tcpPortInput = String(client.tcpPort)
-                    udpPortInput = String(client.udpPort)
-                    tokenInput = client.token
-                    preferUDP = client.preferUDP
-                    autoDirect = client.autoDirectTransport
-                }
-                client.startBonjourDiscovery()
-            }
-            #if !targetEnvironment(macCatalyst)
-            .sheet(isPresented: $showScanner) {
-                QRScannerSheet { code in
-                    if client.applyPairingURL(code, addAsNew: isAddingNew) {
-                        if let cur = client.activeProfile {
-                            loadProfileIntoForm(cur)
-                        }
-                        dismiss()
-                    } else {
-                        client.showToast("无法识别此二维码")
-                        Haptics.shared.error()
+
+            VStack(spacing: 0) {
+                Toggle(isOn: $autoDirect) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("自动优选直连")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                        Text("USB 有线 / AWDL 隔空零配置直连")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.48))
                     }
                 }
+                .tint(Color(hex: "#30d158"))
+                .padding(.vertical, 8)
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                Toggle(isOn: $preferUDP) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("UDP 120Hz 极速指针")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                        Text("低延迟二进制触控板通道，不通自动回落 TCP")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.48))
+                    }
+                }
+                .tint(Color(hex: "#30d158"))
+                .padding(.vertical, 8)
             }
-            #endif
+
+            let canSave = (!effectiveHostList.isEmpty || autoDirect)
+                && !tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Button {
+                Haptics.shared.click()
+                saveAndConnect()
+            } label: {
+                Text(isAddingNew ? "添加并连接此 Mac" : "保存并连接")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(canSave ? .black : .white.opacity(0.4))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(
+                        canSave ? Color.white : Color.white.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSave)
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+        )
+    }
+
+    // MARK: - Discreet Advanced & Experimental Preferences (Pointer Smooth + ROI + Virtual Display Beta)
+
+    private var advancedPreferencesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                Haptics.shared.tap()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    showAdvancedOptions.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text("触控与投屏高级选项")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                    Text(smoothModeTitle)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.4))
+                    Image(systemName: showAdvancedOptions ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.4))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+
+            if showAdvancedOptions {
+                VStack(spacing: 0) {
+                    // 1) Smart Adaptive Pointer Smoothing (auto / off / on)
+                    HStack(spacing: 12) {
+                        Image(systemName: "cursorarrow.motionlines")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color(hex: "#64d2ff"))
+                            .frame(width: 30, height: 30)
+                            .background(Color(hex: "#64d2ff").opacity(0.14), in: Circle())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("指针平滑")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                            Text("默认自动：局域网 0 延迟 1:1，弱网聚包时平滑")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.48))
+                        }
+                        Spacer(minLength: 4)
+                        Menu {
+                            Button {
+                                Haptics.shared.tap()
+                                client.setPointerSmoothMode("auto")
+                            } label: {
+                                Label("自动（推荐）", systemImage: (client.state.pointerSmooth ?? "auto") == "auto" ? "checkmark" : "")
+                            }
+                            Button {
+                                Haptics.shared.tap()
+                                client.setPointerSmoothMode("off")
+                            } label: {
+                                Label("关闭（原生 1:1）", systemImage: client.state.pointerSmooth == "off" ? "checkmark" : "")
+                            }
+                            Button {
+                                Haptics.shared.tap()
+                                client.setPointerSmoothMode("on")
+                            } label: {
+                                Label("始终开启", systemImage: client.state.pointerSmooth == "on" ? "checkmark" : "")
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(smoothModeTitle)
+                                    .font(.caption.weight(.semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+
+                    Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 56)
+
+                    // 2) Zoom ROI High-DPI Resampling Option
+                    HStack(spacing: 12) {
+                        Image(systemName: "plus.magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color(hex: "#5e9eff"))
+                            .frame(width: 30, height: 30)
+                            .background(Color(hex: "#5e9eff").opacity(0.14), in: Circle())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("放大局部超清重采样")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                            Text("投屏放大停手后，自动以 Retina 原画重采样局部细节")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.48))
+                        }
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: $roiResamplingEnabled)
+                            .labelsHidden()
+                            .tint(Color(hex: "#5e9eff"))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+
+                    Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 56)
+
+                    // 3) Dynamic Virtual Display (Beta)
+                    HStack(spacing: 12) {
+                        Image(systemName: "rectangle.portrait.on.rectangle.portrait.angled")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color(hex: "#bf5af2"))
+                            .frame(width: 30, height: 30)
+                            .background(Color(hex: "#bf5af2").opacity(0.16), in: Circle())
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("手机专属虚拟屏")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.white)
+                                Text("BETA")
+                                    .font(.system(size: 9, weight: .black))
+                                    .tracking(0.5)
+                                    .foregroundStyle(Color(hex: "#d8b4fe"))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color(hex: "#bf5af2").opacity(0.22), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color(hex: "#bf5af2").opacity(0.45), lineWidth: 0.6))
+                            }
+                            Text("按手机比例在 Mac 创建独立 HiDPI 屏，竖屏满屏无黑边，断开自动回收")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.48))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: $virtualDisplayBetaEnabled)
+                            .labelsHidden()
+                            .tint(Color(hex: "#bf5af2"))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    // MARK: - Helper Builders
+
+    private func glassCard<Content: View>(
+        tint: Color = Color.white.opacity(0.07),
+        border: Color = Color.white.opacity(0.09),
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .padding(14)
+            .background(tint, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.75)
+            )
+    }
+
+    private func modernField(
+        label: String,
+        placeholder: String,
+        text: Binding<String>,
+        keyboard: UIKeyboardType = .default,
+        monospace: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.5))
+            TextField(placeholder, text: text)
+                .font(monospace ? .footnote.monospaced() : .subheadline)
+                .foregroundStyle(.white)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(keyboard)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                )
         }
     }
 
@@ -703,7 +1198,6 @@ struct ConnectionSheet: View {
     private func commitDraftHost() {
         let trimmed = newHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        // Support pasting multiple addresses separated by comma/space/newline
         let pieces = trimmed.components(separatedBy: CharacterSet(charactersIn: ",，\n "))
         hostInputs = SavedMacProfile.normalizeHostList(hostInputs + pieces)
         newHostDraft = ""
@@ -722,12 +1216,12 @@ struct ConnectionSheet: View {
             udpPortInput = "47832"
             if let frag = url.fragment, !frag.isEmpty {
                 tokenInput = frag
-                // Directly apply & connect when both host and token are present!
                 if client.applyPairingURL(raw, addAsNew: isAddingNew) {
                     dismiss()
                     return
                 }
             }
+            withAnimation { showEditor = true }
             client.showToast("已添加地址到列表")
             Haptics.shared.success()
         } else {
@@ -737,18 +1231,17 @@ struct ConnectionSheet: View {
     }
 
     private var connectedStatusSummary: String {
-        let namePrefix = client.activeDeviceDisplayName.isEmpty ? "" : "[\(client.activeDeviceDisplayName)] "
         let shownHost = client.activeHost.isEmpty ? client.host : client.activeHost
         let shownPort = client.activePort > 0 ? client.activePort : client.tcpPort
         switch client.activeTransport {
         case .usb:
-            return "\(namePrefix)已通过 \(client.activeTransport.detailText) 连接"
+            return client.activeTransport.detailText
         case .p2p:
             return client.p2pPeerName.isEmpty
-                ? "\(namePrefix)已通过 \(client.activeTransport.detailText) 连接"
-                : "\(namePrefix)已通过隔空直连（AWDL）连接 \(client.p2pPeerName)"
+                ? client.activeTransport.detailText
+                : "隔空直连（AWDL）· \(client.p2pPeerName)"
         case .lanUDP, .lanWS, .tailscale, .ponte:
-            return "\(namePrefix)已连接 \(shownHost):\(shownPort) · \(client.activeTransport.detailText)"
+            return "\(shownHost):\(shownPort) · \(client.activeTransport.detailText)"
         case .offline:
             return "重连中"
         }
