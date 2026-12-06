@@ -1373,6 +1373,15 @@ final class RemoteClient: ObservableObject {
         sendCommand(RemoteCommand(kind: "pointer-summon-dock", value: "\(max(0, displayID))"))
     }
 
+    /// Applies a 1-tap window layout / resize / minimize preset to the frontmost Mac window on the viewed display.
+    func sendWindowLayout(_ preset: String, onDisplayID displayID: Int) {
+        sendCommand(RemoteCommand(
+            kind: "window-layout",
+            value: preset,
+            dx: Double(max(0, displayID))
+        ))
+    }
+
     /// Streams Unicode text (English, Chinese, Emoji, URLs) to whichever macOS app currently has focus.
     func sendTypeText(_ text: String, submit: Bool = false, directKeys: Bool = false) {
         sendCommand(RemoteCommand(

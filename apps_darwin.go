@@ -863,6 +863,170 @@ func setActiveVirtualDisplayForFollow(displayID uint32) {
 	}(displayID, stopCh)
 }
 
+// applyWindowLayoutPreset resizes, tiles, shrinks, or minimizes the frontmost regular app's
+// standard window cleanly inside targetDisplayID — making 1-tap window management effortless on a phone!
+func applyWindowLayoutPreset(preset string, targetDisplayID uint32) error {
+	preset = strings.ToLower(strings.TrimSpace(preset))
+	if preset == "" {
+		return errors.New("无效的窗口排版参数")
+	}
+	if preset == "close" {
+		return postKeyCombo("cmd+w")
+	}
+	if err := loadPointer(); err != nil {
+		return err
+	}
+	if !loadAXBridge() || !pointerPermissionFast() {
+		return errors.New("需要辅助功能权限才能调整窗口")
+	}
+
+	pid, bundleID := getFrontmostRegularApp()
+	if pid <= 0 || strings.EqualFold(bundleID, "local.tvcontroller.livingroom") {
+		if preset == "minimize" {
+			return postKeyCombo("cmd+m")
+		}
+		return errors.New("请先点击一个目标应用窗口")
+	}
+
+	if targetDisplayID == 0 {
+		virtualFollow.mu.Lock()
+		targetDisplayID = virtualFollow.displayID
+		virtualFollow.mu.Unlock()
+	}
+	if targetDisplayID == 0 && quartz.mainDisplayID != nil {
+		targetDisplayID = quartz.mainDisplayID()
+	}
+	if quartz.displayBounds == nil || targetDisplayID == 0 {
+		return errors.New("无法获取当前显示器尺寸")
+	}
+	db := quartz.displayBounds(targetDisplayID)
+	if db.Size.W < 100 || db.Size.H < 100 {
+		return errors.New("当前显示器未在线")
+	}
+
+	workArea := mygo.Rectangle{
+		X:      int(db.Origin.X),
+		Y:      int(db.Origin.Y) + 28,
+		Width:  int(db.Size.W),
+		Height: max(120, int(db.Size.H)-28),
+	}
+
+	axApp := axBridge.axCreateApp(pid)
+	if axApp == 0 {
+		return errors.New("无法访问当前应用窗口")
+	}
+	defer axBridge.cfRelease(axApp)
+
+	handled := false
+	isCompactDisplay := workArea.Width <= 960 || workArea.Height > workArea.Width
+	withBestStandardAXWindow(axApp, func(win uintptr) {
+		handled = true
+		if preset == "minimize" {
+			attrMin := makeCFStr("AXMinimized")
+			errCode := axBridge.axSetAttr(win, attrMin, axBridge.cfBoolTrue)
+			axBridge.cfRelease(attrMin)
+			if errCode != 0 {
+				_ = postKeyCombo("cmd+m")
+			}
+			return
+		}
+
+		if isCompactDisplay {
+			rememberVirtualWindowFrame(pid, win)
+		}
+
+		// Exit native macOS FullScreen first if active so AXPosition/AXSize take effect cleanly
+		attrFS := makeCFStr("AXFullScreen")
+		var fsVal uintptr
+		if axBridge.axCopyAttr(win, attrFS, &fsVal) == 0 && fsVal != 0 {
+			isFS := (fsVal == axBridge.cfBoolTrue)
+			axBridge.cfRelease(fsVal)
+			if isFS {
+				_ = axBridge.axSetAttr(win, attrFS, axBridge.cfBoolFalse)
+				time.Sleep(380 * time.Millisecond)
+			}
+		}
+		axBridge.cfRelease(attrFS)
+
+		const margin = 8
+		const gap = 6
+		innerX := workArea.X + margin
+		innerY := workArea.Y + margin
+		innerW := max(320, workArea.Width-margin*2)
+		innerH := max(300, workArea.Height-margin*2)
+
+		var target mygo.Rectangle
+		switch preset {
+		case "fill":
+			target = mygo.Rectangle{X: innerX, Y: innerY, Width: innerW, Height: innerH}
+		case "compact":
+			var w, h int
+			if workArea.Height > workArea.Width {
+				w = max(360, int(float64(innerW)*0.86))
+				h = max(320, int(float64(innerH)*0.54))
+			} else {
+				w = max(460, int(float64(innerW)*0.66))
+				h = max(360, int(float64(innerH)*0.72))
+			}
+			target = mygo.Rectangle{
+				X:      workArea.X + (workArea.Width-w)/2,
+				Y:      workArea.Y + (workArea.Height-h)/2,
+				Width:  w,
+				Height: h,
+			}
+		case "shrink", "grow":
+			cur, ok := readAXWindowFrame(win)
+			if !ok {
+				cur = mygo.Rectangle{X: innerX, Y: innerY, Width: innerW, Height: innerH}
+			}
+			scale := 0.85
+			if preset == "grow" {
+				scale = 1.18
+			}
+			w := int(float64(cur.Width) * scale)
+			h := int(float64(cur.Height) * scale)
+			w = max(360, min(innerW, w))
+			h = max(300, min(innerH, h))
+			cx := cur.X + cur.Width/2
+			cy := cur.Y + cur.Height/2
+			if cx < workArea.X || cx > workArea.X+workArea.Width || cy < workArea.Y || cy > workArea.Y+workArea.Height {
+				cx = workArea.X + workArea.Width/2
+				cy = workArea.Y + workArea.Height/2
+			}
+			nx := max(innerX, min(innerX+innerW-w, cx-w/2))
+			ny := max(innerY, min(innerY+innerH-h, cy-h/2))
+			target = mygo.Rectangle{X: nx, Y: ny, Width: w, Height: h}
+		case "top":
+			halfH := max(240, (innerH-gap)/2)
+			target = mygo.Rectangle{X: innerX, Y: innerY, Width: innerW, Height: halfH}
+		case "bottom":
+			halfH := max(240, (innerH-gap)/2)
+			target = mygo.Rectangle{X: innerX, Y: innerY + halfH + gap, Width: innerW, Height: max(240, innerH-halfH-gap)}
+		case "left":
+			halfW := max(300, (innerW-gap)/2)
+			target = mygo.Rectangle{X: innerX, Y: innerY, Width: halfW, Height: innerH}
+		case "right":
+			halfW := max(300, (innerW-gap)/2)
+			target = mygo.Rectangle{X: innerX + halfW + gap, Y: innerY, Width: max(300, innerW-halfW-gap), Height: innerH}
+		default:
+			return
+		}
+
+		setAXWindowExactFrame(win, target)
+		actRaise := makeCFStr("AXRaise")
+		axBridge.axPerform(win, actRaise)
+		axBridge.cfRelease(actRaise)
+	})
+
+	if !handled {
+		if preset == "minimize" {
+			return postKeyCombo("cmd+m")
+		}
+		return errors.New("当前应用没有可调整的标准窗口")
+	}
+	return nil
+}
+
 // readSystemClipboardText reads plain UTF-8 text from macOS NSPasteboard.generalPasteboard
 // safely without colliding with keyboard_darwin.go's transient paste-typing session.
 func readSystemClipboardText() string {

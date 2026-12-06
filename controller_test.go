@@ -635,4 +635,7 @@ func TestPointerSummonDockIsFastCommand(t *testing.T) {
 	if !isFastCommand("pointer-summon-dock") {
 		t.Fatalf("expected pointer-summon-dock to be dispatched as a fast command")
 	}
+	if !isFastCommand("window-layout") {
+		t.Fatalf("expected window-layout to be dispatched as a fast command")
+	}
 }

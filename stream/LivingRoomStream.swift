@@ -1037,16 +1037,25 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 targetW = nativeW
                 targetH = nativeH
+                // On Phone Virtual Display (e.g. 720x1258 @ 2x HiDPI = 1440x2516), bypass the 1920px HD downscale
+                // whenever user is on HD+ (>= 1920) so we stream untouched 1:1 native 2x Retina pixels directly to the
+                // phone's 3x OLED display (zero fractional 0.76x downscale + 1.2x upscale text blur!).
+                let effectiveMaxLong = (isVirtualActive && params.maxWidth >= 1920)
+                    ? max(params.maxWidth, 2600)
+                    : params.maxWidth
+                let effectiveBitrate = (isVirtualActive && params.bitrate >= 4_500_000)
+                    ? max(params.bitrate, 9_000_000)
+                    : params.bitrate
                 let longEdge = max(targetW, targetH)
-                if longEdge > params.maxWidth {
-                    let scale = Double(params.maxWidth) / Double(longEdge)
+                if longEdge > effectiveMaxLong {
+                    let scale = Double(effectiveMaxLong) / Double(longEdge)
                     targetW = Int((Double(nativeW) * scale).rounded())
                     targetH = Int((Double(nativeH) * scale).rounded())
                 }
                 targetW = max(320, (targetW / 2) * 2)
                 targetH = max(180, (targetH / 2) * 2)
 
-                guard let (session, codec) = createEncoder(width: targetW, height: targetH, fps: params.fps, bitrate: params.bitrate) else {
+                guard let (session, codec) = createEncoder(width: targetW, height: targetH, fps: params.fps, bitrate: effectiveBitrate) else {
                     sendError(code: "encoder_error", message: "无法初始化 macOS VideoToolbox 硬件编码器")
                     return
                 }

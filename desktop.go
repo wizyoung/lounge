@@ -861,6 +861,10 @@ func (d *desktop) executeFast(cmd Command, state State) error {
 	case "pinch-zoom":
 		return handlePinchZoom(cmd.DX, cmd.DY)
 
+	case "window-layout":
+		noteRemoteInteraction()
+		return applyWindowLayoutPreset(cmd.Value, uint32(max(0, int(cmd.DX))))
+
 	case "key":
 		noteRemoteInteraction()
 		return postKeyCombo(cmd.Value)

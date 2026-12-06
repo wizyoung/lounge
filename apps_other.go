@@ -28,6 +28,10 @@ func setActiveVirtualDisplayForFollow(_ uint32) {}
 
 func noteRemoteInteraction() {}
 
+func applyWindowLayoutPreset(_ string, _ uint32) error {
+	return errors.New("仅 macOS 支持窗口排版")
+}
+
 func readSystemClipboardText() string { return "" }
 
 func writeSystemClipboardText(string) error {

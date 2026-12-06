@@ -288,7 +288,7 @@ func (c *Controller) FetchMeta(ctx context.Context, rawURL string) (SiteMeta, er
 
 func isFastCommand(kind string) bool {
 	switch kind {
-	case "pointer-move", "pointer-abs", "pointer-scroll", "pointer-scroll-end", "pointer-drag-start", "pointer-drag-end", "pointer-click", "pointer-start", "pointer-warp-display", "pointer-lock-display", "pointer-summon-dock", "volume-scrub", "seek-scrub", "dock-swipe", "pinch-zoom", "key", "type-text", "type-keys":
+	case "pointer-move", "pointer-abs", "pointer-scroll", "pointer-scroll-end", "pointer-drag-start", "pointer-drag-end", "pointer-click", "pointer-start", "pointer-warp-display", "pointer-lock-display", "pointer-summon-dock", "window-layout", "volume-scrub", "seek-scrub", "dock-swipe", "pinch-zoom", "key", "type-text", "type-keys":
 		return true
 	}
 	return false

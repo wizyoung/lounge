@@ -680,6 +680,8 @@ struct ScreenShareView: View {
                 client.sendKey("cmd+space")
             }
 
+            windowLayoutMenu(compact: false)
+
             bezelIconButton(systemName: "rectangle.3.group", label: "调度中心") {
                 Haptics.shared.tap()
                 client.sendDockSwipeAction("up", onDisplayFrame: stream.displayFrame)
@@ -860,6 +862,8 @@ struct ScreenShareView: View {
                 client.sendKey("cmd+space")
             }
 
+            windowLayoutMenu(compact: true)
+
             bezelIconButton(systemName: "rectangle.3.group", label: "调度中心") {
                 Haptics.shared.tap()
                 client.sendDockSwipeAction("up", onDisplayFrame: stream.displayFrame)
@@ -1007,9 +1011,9 @@ struct ScreenShareView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(highlighted ? .black : .white.opacity(0.9))
-                .frame(width: 36, height: 34)
+                .frame(width: 34, height: 34)
                 .background(
                     highlighted ? Color(hex: "#32d74b") : Color.white.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1170,6 +1174,102 @@ struct ScreenShareView: View {
             )
         }
         return computeVirtualLogicalSize(forStage: estimatedStage)
+    }
+
+    private func windowLayoutMenu(compact: Bool) -> some View {
+        let isPortraitDisplay = stream.displayFrame.height > stream.displayFrame.width
+        return Menu {
+            Section("快捷缩放") {
+                Button {
+                    Haptics.shared.click()
+                    client.sendWindowLayout("compact", onDisplayID: stream.activeDisplayID)
+                } label: {
+                    Label("缩小成居中浮窗", systemImage: "rectangle.compress.vertical")
+                }
+                Button {
+                    Haptics.shared.tap()
+                    client.sendWindowLayout("shrink", onDisplayID: stream.activeDisplayID)
+                } label: {
+                    Label("缩小一档 (-15%)", systemImage: "minus.magnifyingglass")
+                }
+                Button {
+                    Haptics.shared.tap()
+                    client.sendWindowLayout("grow", onDisplayID: stream.activeDisplayID)
+                } label: {
+                    Label("放大一档 (+15%)", systemImage: "plus.magnifyingglass")
+                }
+                Button {
+                    Haptics.shared.click()
+                    client.sendWindowLayout("fill", onDisplayID: stream.activeDisplayID)
+                } label: {
+                    Label("铺满当前屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            }
+
+            Section("一键分屏") {
+                if isPortraitDisplay {
+                    Button {
+                        Haptics.shared.click()
+                        client.sendWindowLayout("top", onDisplayID: stream.activeDisplayID)
+                    } label: {
+                        Label("上半屏", systemImage: "rectangle.tophalf.inset.filled")
+                    }
+                    Button {
+                        Haptics.shared.click()
+                        client.sendWindowLayout("bottom", onDisplayID: stream.activeDisplayID)
+                    } label: {
+                        Label("下半屏", systemImage: "rectangle.bottomhalf.inset.filled")
+                    }
+                } else {
+                    Button {
+                        Haptics.shared.click()
+                        client.sendWindowLayout("left", onDisplayID: stream.activeDisplayID)
+                    } label: {
+                        Label("左半屏", systemImage: "rectangle.lefthalf.inset.filled")
+                    }
+                    Button {
+                        Haptics.shared.click()
+                        client.sendWindowLayout("right", onDisplayID: stream.activeDisplayID)
+                    } label: {
+                        Label("右半屏", systemImage: "rectangle.righthalf.inset.filled")
+                    }
+                    Button {
+                        Haptics.shared.click()
+                        client.sendWindowLayout("top", onDisplayID: stream.activeDisplayID)
+                    } label: {
+                        Label("上半屏", systemImage: "rectangle.tophalf.inset.filled")
+                    }
+                    Button {
+                        Haptics.shared.click()
+                        client.sendWindowLayout("bottom", onDisplayID: stream.activeDisplayID)
+                    } label: {
+                        Label("下半屏", systemImage: "rectangle.bottomhalf.inset.filled")
+                    }
+                }
+            }
+
+            Section("窗口操作") {
+                Button {
+                    Haptics.shared.click()
+                    client.sendWindowLayout("minimize", onDisplayID: stream.activeDisplayID)
+                } label: {
+                    Label("最小化到程序坞 (⌘M)", systemImage: "minus.circle")
+                }
+                Button(role: .destructive) {
+                    Haptics.shared.click()
+                    client.sendWindowLayout("close", onDisplayID: stream.activeDisplayID)
+                } label: {
+                    Label("关闭当前窗口 (⌘W)", systemImage: "xmark.circle")
+                }
+            }
+        } label: {
+            Image(systemName: "macwindow.on.rectangle")
+                .font(.system(size: compact ? 13.5 : 13.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(width: 34, height: 34)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .accessibilityLabel("窗口缩放与分屏")
     }
 
     private func clipboardActionMenu(compact: Bool) -> some View {

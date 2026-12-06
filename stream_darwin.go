@@ -451,6 +451,9 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	maxWidth := parseIntClamp(q.Get("maxWidth"), 1920, 640, 3840)
 	fps := parseIntClamp(q.Get("fps"), 60, 15, 60)
 	bitrate := parseIntClamp(q.Get("bitrate"), 4500000, 500000, 25000000)
+	if virtualEnabled && maxWidth >= 1920 && bitrate >= 4500000 && bitrate < 9000000 {
+		bitrate = 9000000
+	}
 
 	// Scale kernel TCP send buffer by target bitrate (256KB..512KB): prevents multi-MB macOS
 	// bufferbloat while leaving ample headroom for 2K60 (8.5Mbps) IDR frames + WAN RTT.
@@ -978,7 +981,11 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				})
 				sendHelperCmd(clean)
 			case "config":
+				newMaxW := clampInt(req.MaxWidth, 640, 3840)
 				newBitrate := clampInt(req.Bitrate, 500000, 25000000)
+				if req.Virtual != nil && *req.Virtual && newMaxW >= 1920 && newBitrate >= 4500000 && newBitrate < 9000000 {
+					newBitrate = 9000000
+				}
 				if isTCP {
 					_ = tcpConn.SetWriteBuffer(clampInt(newBitrate/24, 256*1024, 512*1024))
 				}
@@ -991,7 +998,7 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				m := map[string]any{
 					"cmd":       "config",
 					"displayId": req.DisplayID,
-					"maxWidth":  clampInt(req.MaxWidth, 640, 3840),
+					"maxWidth":  newMaxW,
 					"fps":       clampInt(req.FPS, 15, 60),
 					"bitrate":   newBitrate,
 				}
