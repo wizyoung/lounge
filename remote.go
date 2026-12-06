@@ -230,6 +230,61 @@ func (rs *RemoteServer) handler() http.Handler {
 		writeJSON(w, rs.controller.Interaction())
 	})
 
+	mux.HandleFunc("GET /api/apps", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"apps": listRunningMacApps(),
+		})
+	})
+
+	mux.HandleFunc("POST /api/apps/activate", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			PID       int32  `json:"pid"`
+			BundleID  string `json:"bundleId"`
+			DisplayID uint32 `json:"displayId"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		if err := dec.Decode(&body); err != nil {
+			http.Error(w, "请求参数无效", http.StatusBadRequest)
+			return
+		}
+		var err error
+		if body.DisplayID > 0 {
+			err = moveAppMainWindowToDisplay(body.PID, body.BundleID, body.DisplayID)
+		} else {
+			err = activateRunningMacApp(body.PID, body.BundleID)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("GET /api/clipboard", func(w http.ResponseWriter, r *http.Request) {
+		text := readSystemClipboardText()
+		writeJSON(w, map[string]any{"text": text})
+	})
+
+	mux.HandleFunc("POST /api/clipboard", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768))
+		if err := dec.Decode(&body); err != nil {
+			http.Error(w, "剪贴板数据无效", http.StatusBadRequest)
+			return
+		}
+		if len(body.Text) > 16384 {
+			http.Error(w, "剪贴板内容过长", http.StatusBadRequest)
+			return
+		}
+		if err := writeSystemClipboardText(body.Text); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
 	mux.HandleFunc("GET /api/debug", func(w http.ResponseWriter, r *http.Request) {
 		pt := currentCursorPoint()
 		snap := rs.controller.Snapshot()

@@ -175,6 +175,16 @@ struct SiteMeta: Codable {
     var icon: String
 }
 
+struct MacRunningApp: Codable, Identifiable, Equatable {
+    var pid: Int32
+    var bundleId: String
+    var name: String
+    var active: Bool
+    var icon: String?
+
+    var id: String { "\(pid):\(bundleId)" }
+}
+
 struct RemoteCommand: Encodable {
     var kind: String
     var value: String = ""

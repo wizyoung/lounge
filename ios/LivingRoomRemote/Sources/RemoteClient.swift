@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Network
+import UIKit
 
 struct DiscoveredMac: Identifiable, Equatable {
     var id: String { name }
@@ -71,6 +72,7 @@ final class RemoteClient: ObservableObject {
     // Multi-Mac device profiles (supports switching seamlessly between 2+ Macs)
     @Published var profiles: [SavedMacProfile] = []
     @Published var activeProfileID: String = ""
+    @Published var runningApps: [MacRunningApp] = []
 
     #if targetEnvironment(macCatalyst)
     @Published var allowSelfLoopbackOverride: Bool = false
@@ -1483,6 +1485,116 @@ final class RemoteClient: ObservableObject {
             throw NSError(domain: "LivingRoom", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         return try JSONDecoder().decode(SiteMeta.self, from: data)
+    }
+
+    // MARK: - Mac Running Apps & Bidirectional Clipboard Sync
+
+    func fetchRunningApps() async {
+        let h = activeHost.isEmpty ? host : activeHost
+        let p = activePort > 0 ? activePort : tcpPort
+        guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/apps") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+            struct AppsResp: Decodable {
+                var apps: [MacRunningApp]?
+            }
+            let decoded = try JSONDecoder().decode(AppsResp.self, from: data)
+            if let apps = decoded.apps {
+                self.runningApps = apps
+            }
+        } catch {}
+    }
+
+    func activateRunningApp(_ app: MacRunningApp, moveToDisplayID: Int? = nil) async {
+        let h = activeHost.isEmpty ? host : activeHost
+        let p = activePort > 0 ? activePort : tcpPort
+        guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/apps/activate") else { return }
+        struct ReqBody: Encodable {
+            var pid: Int32
+            var bundleId: String
+            var displayId: Int?
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3.5
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(ReqBody(pid: app.pid, bundleId: app.bundleId, displayId: moveToDisplayID))
+        do {
+            let (data, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "切换应用失败"
+                showToast(msg)
+                Haptics.shared.error()
+                return
+            }
+            if moveToDisplayID != nil {
+                showToast("已将「\(app.name)」移至当前屏")
+            }
+            await fetchRunningApps()
+        } catch {
+            showToast("无法切换应用")
+        }
+    }
+
+    func pullMacClipboardToPhone() async {
+        let h = activeHost.isEmpty ? host : activeHost
+        let p = activePort > 0 ? activePort : tcpPort
+        guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/clipboard") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                showToast("读取 Mac 剪贴板失败")
+                return
+            }
+            struct ClipResp: Decodable { var text: String }
+            let decoded = try JSONDecoder().decode(ClipResp.self, from: data)
+            let trimmed = decoded.text
+            if trimmed.isEmpty {
+                showToast("Mac 剪贴板为空")
+                return
+            }
+            UIPasteboard.general.string = trimmed
+            Haptics.shared.success()
+            showToast("已复制到本机剪贴板")
+        } catch {
+            showToast("读取 Mac 剪贴板失败")
+        }
+    }
+
+    func pushPhoneClipboardToMac() async {
+        let text = UIPasteboard.general.string ?? ""
+        if text.isEmpty {
+            showToast("本机剪贴板为空")
+            return
+        }
+        let h = activeHost.isEmpty ? host : activeHost
+        let p = activePort > 0 ? activePort : tcpPort
+        guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/clipboard") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3.0
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(["text": text])
+        do {
+            let (_, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                Haptics.shared.success()
+                showToast("已发送到 Mac 剪贴板")
+            } else {
+                showToast("发送剪贴板失败")
+            }
+        } catch {
+            showToast("发送剪贴板失败")
+        }
     }
 
     // MARK: - Bonjour Zero-Config LAN Discovery

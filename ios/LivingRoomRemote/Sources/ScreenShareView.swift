@@ -30,19 +30,29 @@ struct ScreenShareView: View {
     var initialAudioEnabled: Bool = false
 
     @AppStorage("lr.screenShareDisplayID") private var savedScreenDisplayID: Int = 0
+    @AppStorage("lr.screenShareROIEnabled") private var roiResamplingEnabled: Bool = false
     @StateObject private var stream = ScreenStreamClient()
     @State private var controlMode: ScreenControlMode = .directTouch
     @State private var zoomScale: CGFloat = 1.0
+    @State private var viewportNormRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    @State private var minimapPanTick: Int = 0
+    @State private var minimapPanCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var roiDebounceTask: Task<Void, Never>? = nil
     @State private var resetZoomTick: Int = 0
     @State private var hudVisible: Bool = true
-    @State private var bottomDockExpanded: Bool = true
+    @State private var showRunningAppsTray: Bool = false
     @State private var isLandscape: Bool = false
     @State private var inlineKeyboardActive: Bool = false
     @State private var inlineComposing: String = ""
+    @State private var stickyCtrl: Bool = false
+    @State private var stickyOpt: Bool = false
+    @State private var stickyShift: Bool = false
+    @State private var stickyCmd: Bool = false
     @State private var showBatchKeyboardSheet: Bool = false
     @State private var showUnlockSheet: Bool = false
     @State private var showStreamStats: Bool = false
     @State private var macKeyboardCapture: Bool = true
+    @State private var appPollTask: Task<Void, Never>? = nil
 
     private var accentColor: Color {
         if let src = client.state.activeSource {
@@ -68,106 +78,41 @@ struct ScreenShareView: View {
         !client.selfLoopbackProtected && isStreamingLive
     }
 
+    private var effectiveZoomScale: CGFloat {
+        if let roi = stream.activeROIRect, max(roi.width, roi.height) > 0.05 {
+            return max(zoomScale, 1.0 / max(roi.width, roi.height))
+        }
+        return zoomScale
+    }
+
+    private var minimapNormalizedRect: CGRect {
+        if let roi = stream.activeROIRect {
+            // Compose local scrollView viewport inside active ROI rect
+            let vx = roi.origin.x + viewportNormRect.origin.x * roi.size.width
+            let vy = roi.origin.y + viewportNormRect.origin.y * roi.size.height
+            let vw = viewportNormRect.size.width * roi.size.width
+            let vh = viewportNormRect.size.height * roi.size.height
+            return CGRect(x: vx, y: vy, width: vw, height: vh)
+        }
+        return viewportNormRect
+    }
+
+    private var hasAnyStickyModifier: Bool {
+        stickyCtrl || stickyOpt || stickyShift || stickyCmd
+    }
+
+    private var activeRunningApp: MacRunningApp? {
+        client.runningApps.first(where: { $0.active }) ?? client.runningApps.first
+    }
+
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color(hex: "#05060a").ignoresSafeArea()
 
-            // Main layout: when inline keyboard is open, Mac video cleanly fits into the
-            // upper visible viewport ABOVE the keyboard + slim 76pt bar (never blocked!).
-            VStack(spacing: 0) {
-                ZStack {
-                    ScreenVideoCanvas(
-                        stream: stream,
-                        client: client,
-                        controlMode: controlMode,
-                        macResponderActive: macResponderShouldCapture,
-                        macKeyboardCaptureEnabled: macDirectInputActive,
-                        macPointerCaptureEnabled: macPointerInputActive,
-                        accent: UIColor(accentColor),
-                        resetZoomTick: resetZoomTick,
-                        onZoomChanged: { scale in
-                            zoomScale = scale
-                        },
-                        onExitScreenShare: {
-                            inlineKeyboardActive = false
-                            dismiss()
-                        }
-                    )
-                    .ignoresSafeArea(edges: inlineKeyboardActive ? [.top, .horizontal] : .all)
-
-                    overlayForStatus
-
-                    // Top bar (always accessible or collapsible)
-                    if hudVisible {
-                        VStack(spacing: 0) {
-                            topOverlayBar
-                            #if targetEnvironment(macCatalyst)
-                            if client.selfLoopbackProtected {
-                                macLoopbackShieldBanner
-                                    .padding(.top, 8)
-                            }
-                            #endif
-                            if showStreamStats {
-                                HStack {
-                                    streamInspectorCard
-                                    Spacer()
-                                }
-                                .padding(.top, 8)
-                                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
-                            }
-                            Spacer()
-                            if !inlineKeyboardActive {
-                                if bottomDockExpanded {
-                                    bottomOverlayDock
-                                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                                } else {
-                                    collapsedBottomBarHandle
-                                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomTrailing)))
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
-                        .padding(.bottom, inlineKeyboardActive ? 6 : 10)
-                        .transition(.opacity)
-                    } else if !inlineKeyboardActive {
-                        VStack {
-                            HStack {
-                                Spacer()
-                                Button {
-                                    Haptics.shared.tap()
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        hudVisible = true
-                                    }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(statusDotColor)
-                                            .frame(width: 7, height: 7)
-                                        Image(systemName: "slider.horizontal.3")
-                                            .font(.caption.weight(.semibold))
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.9))
-                                }
-                            }
-                            Spacer()
-                        }
-                        .padding(.top, 10)
-                        .padding(.trailing, 12)
-                        .transition(.opacity)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                // Ultra-slim non-blocking Inline Keyboard Dock directly above the iOS keyboard
-                if inlineKeyboardActive {
-                    inlineKeyboardDock
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+            if isLandscape {
+                landscapeLayout
+            } else {
+                portraitLayout
             }
         }
         .preferredColorScheme(.dark)
@@ -191,9 +136,15 @@ struct ScreenShareView: View {
                 audio: initialAudioEnabled,
                 audioOnly: false
             )
+            startAppPolling()
         }
         .onDisappear {
+            roiDebounceTask?.cancel()
+            roiDebounceTask = nil
+            appPollTask?.cancel()
+            appPollTask = nil
             inlineKeyboardActive = false
+            clearStickyModifiers()
             stream.stop()
             #if !targetEnvironment(macCatalyst)
             UIApplication.shared.isIdleTimerDisabled = false
@@ -204,6 +155,7 @@ struct ScreenShareView: View {
             if phase == .active {
                 client.handleForegroundResume()
                 stream.handleForegroundResume()
+                Task { await client.fetchRunningApps() }
             } else if phase == .background {
                 client.handleBackgroundTransition()
             }
@@ -224,13 +176,24 @@ struct ScreenShareView: View {
                 }
             }
         }
+        .onChange(of: roiResamplingEnabled) { _, enabled in
+            if !enabled && stream.activeROIRect != nil {
+                stream.setROI(normalizedRect: nil)
+            } else if enabled && zoomScale >= 1.35 {
+                scheduleROISync(scale: zoomScale, normRect: viewportNormRect)
+            }
+        }
+        .onChange(of: stream.activeROIRect) { oldROI, newROI in
+            // Synchronize scrollView back to 1.0x when ROI stream becomes active so we never double-zoom!
+            if oldROI == nil && newROI != nil {
+                resetZoomTick += 1
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             updateIsLandscapeFlag()
         }
-        .onChange(of: isLandscape) { _, landscape in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                bottomDockExpanded = !landscape
-            }
+        .onChange(of: isLandscape) { _, _ in
+            showRunningAppsTray = false
         }
         .sheet(isPresented: $showBatchKeyboardSheet) {
             RemoteKeyboardSheet(initialTarget: client.interaction.input, onOpenSiteSearch: {
@@ -248,9 +211,171 @@ struct ScreenShareView: View {
         }
     }
 
-    // MARK: - Top Floating Bar
+    // MARK: - Zero-Obstruction Portrait & Landscape Layouts
 
-    private var topOverlayBar: some View {
+    private var portraitLayout: some View {
+        VStack(spacing: 0) {
+            if hudVisible {
+                portraitTopBezelBar
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            videoStageView
+
+            if inlineKeyboardActive {
+                inlineKeyboardDock
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if hudVisible {
+                if showRunningAppsTray {
+                    runningAppsStrip
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                portraitBottomBezelBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
+
+    private var landscapeLayout: some View {
+        HStack(spacing: 0) {
+            if hudVisible {
+                landscapeLeftRail
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+
+            VStack(spacing: 0) {
+                videoStageView
+                if inlineKeyboardActive {
+                    inlineKeyboardDock
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if hudVisible {
+                landscapeRightRail
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+    }
+
+    private var videoStageView: some View {
+        ZStack {
+            ScreenVideoCanvas(
+                stream: stream,
+                client: client,
+                controlMode: controlMode,
+                macResponderActive: macResponderShouldCapture,
+                macKeyboardCaptureEnabled: macDirectInputActive,
+                macPointerCaptureEnabled: macPointerInputActive,
+                accent: UIColor(accentColor),
+                resetZoomTick: resetZoomTick,
+                minimapPanTick: minimapPanTick,
+                minimapPanCenter: minimapPanCenter,
+                onViewportChanged: { scale, normRect in
+                    zoomScale = scale
+                    viewportNormRect = normRect
+                },
+                onViewportGestureEnded: { scale, normRect in
+                    zoomScale = scale
+                    viewportNormRect = normRect
+                    scheduleROISync(scale: scale, normRect: normRect)
+                },
+                onClearROI: {
+                    resetZoomAndROI()
+                },
+                onExitScreenShare: {
+                    inlineKeyboardActive = false
+                    dismiss()
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            overlayForStatus
+
+            // Top-aligned floating telemetry / loopback banner / toast inside stage
+            VStack(spacing: 8) {
+                #if targetEnvironment(macCatalyst)
+                if client.selfLoopbackProtected {
+                    macLoopbackShieldBanner
+                }
+                #endif
+                if showStreamStats {
+                    HStack {
+                        streamInspectorCard
+                        Spacer()
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
+                }
+                if let toast = client.toast, !toast.isEmpty {
+                    Text(toast)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color(hex: "#161a26").opacity(0.92), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .allowsHitTesting(showStreamStats || client.selfLoopbackProtected)
+
+            // Live Draggable PiP Minimap when zoomed in or ROI High-DPI active
+            if effectiveZoomScale > 1.15 || stream.activeROIRect != nil {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        pipMinimapOverlay
+                    }
+                }
+                .padding(.trailing, 12)
+                .padding(.bottom, 12)
+                .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomTrailing)))
+            }
+
+            // Minimal restore handle when HUD is hidden
+            if !hudVisible && !inlineKeyboardActive {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            Haptics.shared.tap()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                hudVisible = true
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(statusDotColor)
+                                    .frame(width: 7, height: 7)
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.9))
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.top, 10)
+                .padding(.trailing, 12)
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+
+    // MARK: - Portrait Bezel Bars (Zero Overlap with Mac Menu Bar & Dock!)
+
+    private var portraitTopBezelBar: some View {
         HStack(spacing: 7) {
             Button {
                 Haptics.shared.tap()
@@ -258,14 +383,13 @@ struct ScreenShareView: View {
                 dismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.subheadline.weight(.bold))
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+                    .frame(width: 32, height: 32)
+                    .background(Color.white.opacity(0.10), in: Circle())
             }
 
-            // Compact, never-truncated live pill — tap to toggle detailed codec/bitrate inspector!
+            // Compact live telemetry pill
             Button {
                 Haptics.shared.tap()
                 withAnimation(.easeInOut(duration: 0.18)) {
@@ -275,23 +399,28 @@ struct ScreenShareView: View {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(statusDotColor)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6.5, height: 6.5)
                     Text(compactStatusText)
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                    Image(systemName: showStreamStats ? "chevron.up" : "info.circle")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.62))
+                    if stream.activeROIRect != nil {
+                        Text("超清")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color(hex: "#32d74b"), in: Capsule())
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6.5)
+                .background(Color.white.opacity(showStreamStats ? 0.18 : 0.09), in: Capsule())
                 .overlay(
                     Capsule().strokeBorder(
-                        showStreamStats ? accentColor.opacity(0.75) : .white.opacity(0.16),
-                        lineWidth: 0.9
+                        showStreamStats ? accentColor.opacity(0.75) : .white.opacity(0.12),
+                        lineWidth: 0.8
                     )
                 )
             }
@@ -299,41 +428,546 @@ struct ScreenShareView: View {
             Spacer(minLength: 2)
 
             #if targetEnvironment(macCatalyst)
-            Text(macDirectInputActive ? "双击 Esc / ⌃⌥Esc 退出" : "按 Esc 退出")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.white.opacity(0.68))
-                .padding(.horizontal, 10)
+            Button {
+                if client.selfLoopbackProtected {
+                    client.allowSelfLoopbackOverride = true
+                } else {
+                    macKeyboardCapture.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: macDirectInputActive ? "keyboard.fill" : "keyboard")
+                        .font(.caption2.weight(.semibold))
+                    Text(client.selfLoopbackProtected ? "自环保护" : (macKeyboardCapture ? "直通" : "暂停"))
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(macDirectInputActive ? .black : .white)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 0.7))
+                .background(
+                    client.selfLoopbackProtected
+                        ? Color(hex: "#ff9f0a")
+                        : (macDirectInputActive ? Color(hex: "#32d74b") : Color.white.opacity(0.10)),
+                    in: Capsule()
+                )
+            }
+            #else
+            // Control mode toggle (Direct Touch <-> Trackpad)
+            Button {
+                Haptics.shared.click()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    controlMode = (controlMode == .directTouch) ? .trackpad : .directTouch
+                }
+            } label: {
+                Image(systemName: controlMode.icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(controlMode == .trackpad ? .black : .white)
+                    .frame(width: 32, height: 32)
+                    .background(
+                        controlMode == .trackpad ? Color.white : Color.white.opacity(0.10),
+                        in: Circle()
+                    )
+            }
+            .accessibilityLabel(controlMode.title)
             #endif
 
-            // Always-accessible 1-tap Audio Routing toggle right inside Screen Share (zero backing out!)
+            // Prominent Display Picker pill (Built-in <-> External TV)
+            if stream.displays.count > 1 {
+                displaySwitcherMenu(compact: false)
+            }
+
+            // Bidirectional Clipboard Menu
+            clipboardActionMenu(compact: true)
+
+            // 1-tap Audio Routing Toggle
             Button {
                 Haptics.shared.click()
                 stream.setAudioEnabled(!stream.audioEnabled, muteMac: true)
             } label: {
                 Image(systemName: "headphones")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(stream.audioEnabled ? .black : .white)
                     .frame(width: 32, height: 32)
-                    .background {
-                        if stream.audioEnabled {
-                            Circle().fill(Color(hex: "#32d74b"))
-                        } else {
-                            Circle().fill(.ultraThinMaterial)
-                        }
-                    }
-                    .overlay(
-                        Circle().strokeBorder(
-                            stream.audioEnabled ? Color(hex: "#32d74b") : .white.opacity(0.16),
-                            lineWidth: 0.8
-                        )
+                    .background(
+                        stream.audioEnabled ? Color(hex: "#32d74b") : Color.white.opacity(0.10),
+                        in: Circle()
                     )
             }
             .accessibilityLabel(stream.audioEnabled ? "关闭投屏音频" : "开启投屏音频")
 
-            // Quality Selector (流畅 / 高清 / 超清 / 4K)
+            // More Actions Menu (Quality, Privacy, ROI Resampling, Sensitivity, Rotate, Hide)
+            moreSettingsMenu
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(hex: "#080a10"))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
+        }
+    }
+
+    private var portraitBottomBezelBar: some View {
+        HStack(spacing: 4) {
+            // Running Mac Apps Switcher Button (shows live active Mac app icon!)
+            Button {
+                Haptics.shared.tap()
+                Task { await client.fetchRunningApps() }
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                    showRunningAppsTray.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    macAppIconView(activeRunningApp, size: 22)
+                    if showRunningAppsTray {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 36)
+                .background(
+                    showRunningAppsTray ? Color.white.opacity(0.18) : Color.white.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            }
+            .accessibilityLabel("切换运行中的应用")
+
+            Spacer(minLength: 2)
+
+            bezelIconButton(systemName: "magnifyingglass", label: "聚焦搜索") {
+                Haptics.shared.tap()
+                client.sendKey("cmd+space")
+            }
+
+            bezelIconButton(systemName: "rectangle.3.group", label: "调度中心") {
+                Haptics.shared.tap()
+                client.sendDockSwipeAction("up", onDisplayFrame: stream.displayFrame)
+            }
+
+            bezelIconButton(systemName: "chevron.left.square", label: "左桌面") {
+                Haptics.shared.tap()
+                client.sendDockSwipeAction("left", onDisplayFrame: stream.displayFrame)
+            }
+
+            bezelIconButton(systemName: "chevron.right.square", label: "右桌面") {
+                Haptics.shared.tap()
+                client.sendDockSwipeAction("right", onDisplayFrame: stream.displayFrame)
+            }
+
+            bezelIconButton(systemName: "cursorarrow.click.2", label: "右键") {
+                Haptics.shared.rightClick()
+                client.sendPointerClick("right")
+            }
+
+            #if !targetEnvironment(macCatalyst)
+            let hasInput = client.interaction.input != nil
+            bezelIconButton(
+                systemName: "keyboard",
+                label: "键盘",
+                highlighted: hasInput
+            ) {
+                Haptics.shared.tap()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showStreamStats = false
+                    showRunningAppsTray = false
+                    inlineKeyboardActive = true
+                }
+            }
+            #else
+            bezelIconButton(systemName: "text.cursor", label: "整段粘贴") {
+                showBatchKeyboardSheet = true
+            }
+            #endif
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(hex: "#080a10"))
+        .overlay(alignment: .top) {
+            Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
+        }
+    }
+
+    // MARK: - Landscape Side Rails (Yosei-Inspired Zero-Obstruction Bezel Controls)
+
+    private var landscapeLeftRail: some View {
+        VStack(spacing: 12) {
+            Button {
+                Haptics.shared.tap()
+                inlineKeyboardActive = false
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.11), in: Circle())
+            }
+
+            Button {
+                Haptics.shared.tap()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showStreamStats.toggle()
+                }
+            } label: {
+                VStack(spacing: 2) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(stream.liveFPS > 0 ? "\(stream.liveFPS)" : "--")
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .frame(width: 34, height: 34)
+                .background(Color.white.opacity(showStreamStats ? 0.18 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            #if !targetEnvironment(macCatalyst)
+            Button {
+                Haptics.shared.click()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    controlMode = (controlMode == .directTouch) ? .trackpad : .directTouch
+                }
+            } label: {
+                Image(systemName: controlMode.icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(controlMode == .trackpad ? .black : .white)
+                    .frame(width: 34, height: 34)
+                    .background(controlMode == .trackpad ? Color.white : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            Button {
+                Haptics.shared.tap()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showStreamStats = false
+                    inlineKeyboardActive.toggle()
+                }
+            } label: {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(inlineKeyboardActive ? .black : .white)
+                    .frame(width: 34, height: 34)
+                    .background(inlineKeyboardActive ? Color(hex: "#32d74b") : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            #endif
+
+            Spacer(minLength: 4)
+
+            // Active Mac App Switcher Menu on bottom-left rail
+            Menu {
+                Section("正在运行的 Mac 应用") {
+                    ForEach(client.runningApps) { app in
+                        Button {
+                            Haptics.shared.tap()
+                            Task { await client.activateRunningApp(app) }
+                        } label: {
+                            HStack {
+                                Text(app.name)
+                                if app.active {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                if stream.activeDisplayID > 0 && !client.runningApps.isEmpty {
+                    Menu("移到当前显示的屏幕") {
+                        ForEach(client.runningApps) { app in
+                            Button("将「\(app.name)」移到此屏") {
+                                Haptics.shared.click()
+                                Task { await client.activateRunningApp(app, moveToDisplayID: stream.activeDisplayID) }
+                            }
+                        }
+                    }
+                }
+                Button {
+                    Task { await client.fetchRunningApps() }
+                } label: {
+                    Label("刷新应用列表", systemImage: "arrow.clockwise")
+                }
+            } label: {
+                macAppIconView(activeRunningApp, size: 28)
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(.vertical, 10)
+        .frame(width: 48)
+        .frame(maxHeight: .infinity)
+        .background(Color(hex: "#080a10"))
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(.white.opacity(0.08)).frame(width: 0.5)
+        }
+    }
+
+    private var landscapeRightRail: some View {
+        VStack(spacing: 12) {
+            clipboardActionMenu(compact: true)
+
+            if stream.displays.count > 1 {
+                displaySwitcherMenu(compact: true)
+            }
+
+            Button {
+                Haptics.shared.click()
+                stream.setAudioEnabled(!stream.audioEnabled, muteMac: true)
+            } label: {
+                Image(systemName: "headphones")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(stream.audioEnabled ? .black : .white)
+                    .frame(width: 34, height: 34)
+                    .background(stream.audioEnabled ? Color(hex: "#32d74b") : Color.white.opacity(0.10), in: Circle())
+            }
+
+            moreSettingsMenu
+
+            Spacer(minLength: 4)
+
+            bezelIconButton(systemName: "magnifyingglass", label: "聚焦搜索") {
+                Haptics.shared.tap()
+                client.sendKey("cmd+space")
+            }
+
+            bezelIconButton(systemName: "rectangle.3.group", label: "调度中心") {
+                Haptics.shared.tap()
+                client.sendDockSwipeAction("up", onDisplayFrame: stream.displayFrame)
+            }
+
+            Menu {
+                Button {
+                    Haptics.shared.tap()
+                    client.sendDockSwipeAction("left", onDisplayFrame: stream.displayFrame)
+                } label: {
+                    Label("向左切换桌面", systemImage: "arrow.left.square")
+                }
+                Button {
+                    Haptics.shared.tap()
+                    client.sendDockSwipeAction("right", onDisplayFrame: stream.displayFrame)
+                } label: {
+                    Label("向右切换桌面", systemImage: "arrow.right.square")
+                }
+                Divider()
+                Button {
+                    Haptics.shared.rightClick()
+                    client.sendPointerClick("right")
+                } label: {
+                    Label("发送右键点击", systemImage: "cursorarrow.click.2")
+                }
+                Button {
+                    Haptics.shared.tap()
+                    client.sendKey("escape")
+                } label: {
+                    Label("发送 Esc", systemImage: "escape")
+                }
+            } label: {
+                Image(systemName: "command")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(.vertical, 10)
+        .frame(width: 48)
+        .frame(maxHeight: .infinity)
+        .background(Color(hex: "#080a10"))
+        .overlay(alignment: .leading) {
+            Rectangle().fill(.white.opacity(0.08)).frame(width: 0.5)
+        }
+    }
+
+    // MARK: - Shared Controls (Running Apps Strip, Clipboard, Display Switcher, More Menu, PiP Minimap)
+
+    private var runningAppsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if client.runningApps.isEmpty {
+                    Text("正在读取 Mac 运行中的应用…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                } else {
+                    ForEach(client.runningApps) { app in
+                        Button {
+                            Haptics.shared.tap()
+                            Task { await client.activateRunningApp(app) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                macAppIconView(app, size: 22)
+                                Text(app.name)
+                                    .font(.caption.weight(app.active ? .bold : .medium))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                app.active ? accentColor.opacity(0.28) : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    app.active ? accentColor.opacity(0.8) : .white.opacity(0.12),
+                                    lineWidth: 0.9
+                                )
+                            )
+                        }
+                        .contextMenu {
+                            Button {
+                                Task { await client.activateRunningApp(app) }
+                            } label: {
+                                Label("切换到「\(app.name)」", systemImage: "macwindow")
+                            }
+                            if stream.activeDisplayID > 0 {
+                                Button {
+                                    Task { await client.activateRunningApp(app, moveToDisplayID: stream.activeDisplayID) }
+                                } label: {
+                                    Label("移到当前屏幕", systemImage: "rectangle.portrait.and.arrow.right")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
+        .background(Color(hex: "#0d1018"))
+        .overlay(alignment: .top) {
+            Rectangle().fill(.white.opacity(0.10)).frame(height: 0.5)
+        }
+    }
+
+    @ViewBuilder
+    private func macAppIconView(_ app: MacRunningApp?, size: CGFloat) -> some View {
+        if let app, let img = decodeBase64AppIcon(app.icon) {
+            Image(uiImage: img)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+        } else {
+            Image(systemName: "square.stack.3d.up.fill")
+                .font(.system(size: size * 0.62, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.86))
+                .frame(width: size, height: size)
+        }
+    }
+
+    private func decodeBase64AppIcon(_ dataURI: String?) -> UIImage? {
+        guard let raw = dataURI, !raw.isEmpty else { return nil }
+        let b64: String
+        if let comma = raw.firstIndex(of: ",") {
+            b64 = String(raw[raw.index(after: comma)...])
+        } else {
+            b64 = raw
+        }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return UIImage(data: data)
+    }
+
+    private func bezelIconButton(
+        systemName: String,
+        label: String,
+        highlighted: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(highlighted ? .black : .white.opacity(0.9))
+                .frame(width: 36, height: 34)
+                .background(
+                    highlighted ? Color(hex: "#32d74b") : Color.white.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+        }
+        .accessibilityLabel(label)
+    }
+
+    private func displaySwitcherMenu(compact: Bool) -> some View {
+        Menu {
+            ForEach(stream.displays) { d in
+                Button {
+                    Haptics.shared.tap()
+                    savedScreenDisplayID = d.id
+                    stream.switchDisplay(d.id)
+                } label: {
+                    HStack {
+                        Image(systemName: d.isBuiltIn ? "laptopcomputer" : "tv")
+                        Text("\(displayDisplayName(d)) (\(d.width)×\(d.height))")
+                        if d.id == stream.activeDisplayID {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            if compact {
+                Image(systemName: activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.10), in: Circle())
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(activeStreamDisplayShortTitle)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6.5)
+                .background(Color.white.opacity(0.10), in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.7))
+            }
+        }
+        .accessibilityLabel("切换显示器")
+    }
+
+    private func clipboardActionMenu(compact: Bool) -> some View {
+        Menu {
+            Button {
+                Haptics.shared.tap()
+                Task { await client.pushPhoneClipboardToMac() }
+            } label: {
+                Label("发送手机剪贴板 → Mac", systemImage: "arrow.up.doc")
+            }
+            Button {
+                Haptics.shared.tap()
+                Task {
+                    await client.pushPhoneClipboardToMac()
+                    try? await Task.sleep(for: .milliseconds(80))
+                    client.sendKey("cmd+v")
+                }
+            } label: {
+                Label("发送并直接粘贴到 Mac (⌘V)", systemImage: "doc.on.clipboard.fill")
+            }
+            Divider()
+            Button {
+                Haptics.shared.tap()
+                Task { await client.pullMacClipboardToPhone() }
+            } label: {
+                Label("读取 Mac 剪贴板 → 手机", systemImage: "arrow.down.doc")
+            }
+        } label: {
+            Image(systemName: "doc.on.clipboard")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: compact ? 32 : 34, height: compact ? 32 : 34)
+                .background(Color.white.opacity(0.10), in: Circle())
+        }
+        .accessibilityLabel("双向剪贴板")
+    }
+
+    private var moreSettingsMenu: some View {
+        Menu {
             Menu {
                 ForEach(StreamQuality.allCases) { q in
                     Button {
@@ -349,92 +983,289 @@ struct ScreenShareView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 3) {
-                    Text(stream.quality.title)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
+                Label("画质：\(stream.quality.title)", systemImage: "sparkles.tv")
             }
 
-            // Prominent Display Picker pill showing active display name (Mac Built-in <-> External TV)
-            if stream.displays.count > 1 {
-                Menu {
-                    ForEach(stream.displays) { d in
-                        Button {
-                            Haptics.shared.tap()
-                            savedScreenDisplayID = d.id
-                            stream.switchDisplay(d.id)
-                        } label: {
-                            HStack {
-                                Image(systemName: d.isBuiltIn ? "laptopcomputer" : "tv")
-                                Text("\(displayDisplayName(d)) (\(d.width)×\(d.height))")
-                                if d.id == stream.activeDisplayID {
-                                    Image(systemName: "checkmark")
-                                }
+            Button {
+                Haptics.shared.click()
+                stream.setPrivacyEnabled(!stream.privacyEnabled)
+            } label: {
+                Label(
+                    stream.privacyEnabled ? "关闭隐私黑屏" : "开启隐私黑屏",
+                    systemImage: stream.privacyEnabled ? "eye.fill" : "eye.slash"
+                )
+            }
+
+            Button {
+                Haptics.shared.tap()
+                roiResamplingEnabled.toggle()
+            } label: {
+                HStack {
+                    Label("放大局部超清重采样", systemImage: "plus.magnifyingglass")
+                    if roiResamplingEnabled {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+
+            #if !targetEnvironment(macCatalyst)
+            Menu {
+                let presets: [(String, Double)] = [
+                    ("0.8x · 精细慢速", 0.8),
+                    ("1.1x · 标准", 1.1),
+                    ("1.45x · 推荐", 1.45),
+                    ("1.85x · 快捷", 1.85),
+                    ("2.4x · 极速大屏", 2.4),
+                ]
+                ForEach(presets, id: \.1) { item in
+                    Button {
+                        Haptics.shared.tap()
+                        client.trackpadSensitivity = item.1
+                    } label: {
+                        HStack {
+                            Text(item.0)
+                            if abs(client.trackpadSensitivity - item.1) < 0.08 {
+                                Image(systemName: "checkmark")
                             }
                         }
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(activeStreamDisplayShortTitle)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
                 }
-                .accessibilityLabel("切换显示器")
+            } label: {
+                Label(String(format: "触控板灵敏度 %.1fx", client.trackpadSensitivity), systemImage: "cursorarrow.motionlines")
             }
 
-            // Explicit Force Landscape / Portrait toggle (iOS only; Mac Catalyst window resizes freely)
-            #if !targetEnvironment(macCatalyst)
+            Menu {
+                ForEach([("auto", "自动（智能切换）"), ("off", "直通（1:1 零阻尼）"), ("on", "平滑（高抖动抗卡顿）")], id: \.0) { item in
+                    Button {
+                        Haptics.shared.tap()
+                        client.setPointerSmoothMode(item.0)
+                    } label: {
+                        HStack {
+                            Text(item.1)
+                            if (client.state.pointerSmooth ?? "auto") == item.0 {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label("指针平滑", systemImage: "waveform.path")
+            }
+
+            Divider()
+
             Button {
                 Haptics.shared.click()
                 toggleOrientation()
             } label: {
-                Image(systemName: isLandscape ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+                Label(isLandscape ? "切换为竖屏" : "切换为横屏", systemImage: isLandscape ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
             }
-            .accessibilityLabel(isLandscape ? "竖屏" : "横屏")
             #endif
 
-            // Collapse HUD
             Button {
                 Haptics.shared.tap()
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showStreamStats = false
+                    showRunningAppsTray = false
                     hudVisible = false
                 }
             } label: {
-                Image(systemName: "eye.slash")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 32, height: 32)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
+                Label("隐藏工具栏（沉浸模式）", systemImage: "rectangle.dashed")
             }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 32, height: 32)
+                .background(Color.white.opacity(0.10), in: Circle())
+        }
+        .accessibilityLabel("更多投屏选项")
+    }
+
+    // MARK: - Live Draggable PiP Minimap (Shown When Zoomed or ROI Resampled)
+
+    private var pipMinimapOverlay: some View {
+        let aspect = max(0.55, min(2.2, stream.displayFrame.width / max(1, stream.displayFrame.height)))
+        let mapW: CGFloat = 96
+        let mapH: CGFloat = max(46, min(86, mapW / aspect))
+        let norm = minimapNormalizedRect
+
+        return VStack(alignment: .trailing, spacing: 5) {
+            Button {
+                Haptics.shared.tap()
+                resetZoomAndROI()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 9, weight: .bold))
+                    Text(String(format: "%.1f×", effectiveZoomScale))
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                    if stream.activeROIRect != nil {
+                        Text("ROI")
+                            .font(.system(size: 8.5, weight: .heavy))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color(hex: "#32d74b"), in: Capsule())
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(hex: "#10131e").opacity(0.9), in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.7))
+            }
+
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(hex: "#0d1018").opacity(0.86))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                    )
+
+                // Subtle grid lines suggesting full desktop bounds
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill((stream.activeROIRect != nil ? Color(hex: "#32d74b") : accentColor).opacity(0.26))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(
+                                stream.activeROIRect != nil ? Color(hex: "#32d74b") : .white,
+                                lineWidth: 1.4
+                            )
+                    )
+                    .frame(
+                        width: max(12, min(mapW, norm.width * mapW)),
+                        height: max(10, min(mapH, norm.height * mapH))
+                    )
+                    .offset(
+                        x: max(0, min(mapW - max(12, norm.width * mapW), norm.origin.x * mapW)),
+                        y: max(0, min(mapH - max(10, norm.height * mapH), norm.origin.y * mapH))
+                    )
+            }
+            .frame(width: mapW, height: mapH)
+            .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let cx = max(0.0, min(1.0, value.location.x / mapW))
+                        let cy = max(0.0, min(1.0, value.location.y / mapH))
+                        if let roi = stream.activeROIRect {
+                            // Shift ROI window smoothly to drag target
+                            let nx = max(0.0, min(1.0 - roi.width, cx - roi.width * 0.5))
+                            let ny = max(0.0, min(1.0 - roi.height, cy - roi.height * 0.5))
+                            scheduleROISync(
+                                scale: 1.0 / max(0.14, max(roi.width, roi.height)),
+                                normRect: CGRect(x: nx, y: ny, width: roi.width, height: roi.height),
+                                delayMs: 80
+                            )
+                        } else {
+                            minimapPanCenter = CGPoint(x: cx, y: cy)
+                            minimapPanTick += 1
+                        }
+                    }
+            )
+        }
+    }
+
+    private func startAppPolling() {
+        appPollTask?.cancel()
+        appPollTask = Task {
+            await client.fetchRunningApps()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled else { break }
+                await client.fetchRunningApps()
+            }
+        }
+    }
+
+    private func resetZoomAndROI() {
+        roiDebounceTask?.cancel()
+        roiDebounceTask = nil
+        if stream.activeROIRect != nil {
+            stream.setROI(normalizedRect: nil)
+        }
+        resetZoomTick += 1
+        zoomScale = 1.0
+        viewportNormRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    private func scheduleROISync(scale: CGFloat, normRect: CGRect, delayMs: Int = 240) {
+        roiDebounceTask?.cancel()
+        roiDebounceTask = nil
+        guard roiResamplingEnabled else { return }
+
+        if scale < 1.15 && stream.activeROIRect == nil {
+            return
+        }
+        if scale < 1.12 && stream.activeROIRect != nil {
+            stream.setROI(normalizedRect: nil)
+            return
+        }
+        guard scale >= 1.35 || stream.activeROIRect != nil else { return }
+
+        // Map viewport rect relative to full Mac display (handles zooming further inside an existing ROI!)
+        let targetRect: CGRect
+        if let curROI = stream.activeROIRect, scale > 1.15 {
+            targetRect = CGRect(
+                x: curROI.origin.x + normRect.origin.x * curROI.width,
+                y: curROI.origin.y + normRect.origin.y * curROI.height,
+                width: normRect.width * curROI.width,
+                height: normRect.height * curROI.height
+            )
+        } else {
+            targetRect = normRect
+        }
+
+        roiDebounceTask = Task {
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, roiResamplingEnabled else { return }
+            stream.setROI(normalizedRect: targetRect)
+        }
+    }
+
+    private func clearStickyModifiers() {
+        stickyCtrl = false
+        stickyOpt = false
+        stickyShift = false
+        stickyCmd = false
+    }
+
+    private func sendKeyWithStickyModifiers(_ baseKey: String) {
+        var parts: [String] = []
+        if stickyCtrl { parts.append("ctrl") }
+        if stickyOpt { parts.append("opt") }
+        if stickyShift { parts.append("shift") }
+        if stickyCmd { parts.append("cmd") }
+        parts.append(baseKey)
+        client.sendKey(parts.joined(separator: "+"))
+        if hasAnyStickyModifier {
+            clearStickyModifiers()
+        }
+    }
+
+    private func mappedSingleCharKeyName(_ ch: Character) -> String? {
+        let s = String(ch).lowercased()
+        if s.count == 1, let scalar = s.unicodeScalars.first {
+            if (scalar.value >= 97 && scalar.value <= 122) || (scalar.value >= 48 && scalar.value <= 57) {
+                return s
+            }
+        }
+        switch ch {
+        case " ": return "space"
+        case "-": return "minus"
+        case "=": return "equal"
+        case "[": return "leftbracket"
+        case "]": return "rightbracket"
+        case "\\": return "backslash"
+        case ";": return "semicolon"
+        case "'": return "quote"
+        case "`": return "grave"
+        case ",": return "comma"
+        case ".": return "period"
+        case "/": return "slash"
+        default: return nil
         }
     }
 
@@ -503,9 +1334,12 @@ struct ScreenShareView: View {
                 statRow("实时码率", String(format: "%.2f Mbps（上限 %.1f Mbps）", stream.liveMbps, maxMbps))
                 statRow("音频投屏", stream.audioEnabled ? "48kHz AAC 手机发声 · 音画同步（Mac 已静音）" : "未开启（Mac 扬声器发声）")
                 statRow("连接通道", transportInspectorText)
-                if stream.privacyEnabled {
-                    statRow("隐私黑屏", "已开启（Mac 实体屏已黑屏，断开自动锁屏）")
-                }
+            if let roi = stream.activeROIRect {
+                statRow("局部超清", String(format: "已启用 (%.0f%% × %.0f%% 原始像素重采样)", roi.width * 100, roi.height * 100))
+            }
+            if stream.privacyEnabled {
+                statRow("隐私黑屏", "已开启（Mac 实体屏已黑屏，断开自动锁屏）")
+            }
                 if client.clamshellKeepaliveActive {
                     statRow("合盖保活", "5900 零画面共享保活中（防合盖息屏重锁）")
                 }
@@ -547,261 +1381,7 @@ struct ScreenShareView: View {
         }
     }
 
-    // MARK: - Bottom Floating Action Dock (Collapsible so Landscape never covers Mac screen!)
-
-    private var collapsedBottomBarHandle: some View {
-        HStack(spacing: 8) {
-            Spacer()
-            if zoomScale > 1.05 {
-                Button {
-                    Haptics.shared.tap()
-                    resetZoomTick += 1
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.right.and.arrow.up.left")
-                            .font(.caption2.weight(.bold))
-                        Text(String(format: "%.1fx", zoomScale))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                    }
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(Color.white, in: Capsule())
-                }
-            }
-
-            Button {
-                Haptics.shared.tap()
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                    bottomDockExpanded = true
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "chevron.up")
-                        .font(.caption2.weight(.bold))
-                    Text("工具栏")
-                        .font(.caption.weight(.semibold))
-                    if stream.audioEnabled {
-                        Image(systemName: "headphones")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color(hex: "#32d74b"))
-                    }
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.9))
-            }
-        }
-    }
-
-    private var bottomOverlayDock: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                // One-tap fold button to tuck bottom bar away into corner handle
-                Button {
-                    Haptics.shared.tap()
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                        bottomDockExpanded = false
-                    }
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .frame(width: 34, height: 34)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
-                }
-                .accessibilityLabel("收纳工具栏")
-
-                #if targetEnvironment(macCatalyst)
-                // Physical Keyboard & Mouse Direct Passthrough Toggle on Mac Catalyst
-                hudPill(
-                    icon: macDirectInputActive ? "keyboard.fill" : "keyboard",
-                    title: client.selfLoopbackProtected
-                        ? "自环保护中"
-                        : (macKeyboardCapture ? "实体键鼠直通" : "键盘已暂停（按Esc退）"),
-                    tint: client.selfLoopbackProtected
-                        ? Color(hex: "#ff9f0a")
-                        : (macKeyboardCapture ? Color(hex: "#32d74b") : nil),
-                    darkText: client.selfLoopbackProtected || macKeyboardCapture
-                ) {
-                    if client.selfLoopbackProtected {
-                        client.allowSelfLoopbackOverride = true
-                    } else {
-                        macKeyboardCapture.toggle()
-                    }
-                }
-                #else
-                // Control Mode Toggle: Direct Touch <-> Trackpad
-                Button {
-                    Haptics.shared.click()
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        controlMode = (controlMode == .directTouch) ? .trackpad : .directTouch
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: controlMode.icon)
-                            .font(.caption.weight(.semibold))
-                        Text(controlMode.title)
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(accentColor.opacity(0.42), in: Capsule())
-                    .overlay(Capsule().strokeBorder(accentColor.opacity(0.75), lineWidth: 1))
-                }
-                #endif
-
-                // Audio Routing Toggle: Local Speakers / AirPods (Mute Remote Mac) <-> Remote Mac Speakers
-                #if targetEnvironment(macCatalyst)
-                hudPill(
-                    icon: stream.audioEnabled ? "headphones" : "speaker.wave.2",
-                    title: stream.audioEnabled ? "本机发声" : "声音投本机",
-                    tint: stream.audioEnabled ? Color(hex: "#32d74b") : nil,
-                    darkText: stream.audioEnabled
-                ) {
-                    stream.setAudioEnabled(!stream.audioEnabled, muteMac: true)
-                }
-                #else
-                hudPill(
-                    icon: stream.audioEnabled ? "headphones" : "speaker.wave.2",
-                    title: stream.audioEnabled ? "手机发声" : "声音投手机",
-                    tint: stream.audioEnabled ? Color(hex: "#32d74b") : nil,
-                    darkText: stream.audioEnabled
-                ) {
-                    Haptics.shared.click()
-                    stream.setAudioEnabled(!stream.audioEnabled, muteMac: true)
-                }
-                #endif
-
-                // Optional Privacy Curtain Toggle: blacks out Mac physical displays while keeping phone stream crystal clear!
-                hudPill(
-                    icon: stream.privacyEnabled ? "eye.slash.fill" : "eye.slash",
-                    title: stream.privacyEnabled ? "隐私黑屏中" : "隐私黑屏",
-                    tint: stream.privacyEnabled ? Color(hex: "#ff9f0a") : nil,
-                    darkText: stream.privacyEnabled
-                ) {
-                    Haptics.shared.click()
-                    stream.setPrivacyEnabled(!stream.privacyEnabled)
-                }
-
-                #if targetEnvironment(macCatalyst)
-                hudPill(icon: "globe", title: "中/英") {
-                    client.sendKey("capslock")
-                }
-
-                hudPill(icon: "magnifyingglass", title: "⌘Space") {
-                    client.sendKey("cmd+space")
-                }
-
-                hudPill(icon: "text.cursor", title: "整段粘贴") {
-                    showBatchKeyboardSheet = true
-                }
-                #else
-                // Inline non-blocking Keyboard button
-                let hasInput = client.interaction.input != nil
-                hudPill(
-                    icon: "keyboard",
-                    title: hasInput ? "输入中" : "键盘",
-                    tint: hasInput ? Color(hex: "#32d74b") : nil,
-                    darkText: hasInput
-                ) {
-                    Haptics.shared.tap()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showStreamStats = false
-                        inlineKeyboardActive = true
-                    }
-                }
-
-                // Quick Trackpad Sensitivity Menu (especially handy in Trackpad mode!)
-                Menu {
-                    let presets: [(String, Double)] = [
-                        ("0.8x · 精细慢速", 0.8),
-                        ("1.1x · 标准", 1.1),
-                        ("1.45x · 推荐", 1.45),
-                        ("1.85x · 快捷", 1.85),
-                        ("2.4x · 极速大屏", 2.4),
-                    ]
-                    ForEach(presets, id: \.1) { item in
-                        Button {
-                            Haptics.shared.tap()
-                            client.trackpadSensitivity = item.1
-                        } label: {
-                            HStack {
-                                Text(item.0)
-                                if abs(client.trackpadSensitivity - item.1) < 0.08 {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "cursorarrow.motionlines")
-                            .font(.caption.weight(.semibold))
-                        Text(String(format: "灵敏 %.1fx", client.trackpadSensitivity))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 9)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
-                }
-                #endif
-
-                // Reset Zoom pill (visible when zoomed in)
-                if zoomScale > 1.05 {
-                    Button {
-                        Haptics.shared.tap()
-                        resetZoomTick += 1
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.caption2.weight(.bold))
-                            Text(String(format: "%.1fx 复位", zoomScale))
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                        }
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 9)
-                        .background(Color.white, in: Capsule())
-                    }
-                }
-
-                hudPill(icon: "escape", title: "Esc") {
-                    Haptics.shared.tap()
-                    client.sendKey("escape")
-                }
-
-                hudPill(icon: "cursorarrow.click.2", title: "右键") {
-                    Haptics.shared.rightClick()
-                    client.sendPointerClick("right")
-                }
-
-                hudPill(icon: "arrow.left.square", title: "左桌面") {
-                    Haptics.shared.tap()
-                    client.sendDockSwipeAction("left", onDisplayFrame: stream.displayFrame)
-                }
-
-                hudPill(icon: "arrow.right.square", title: "右桌面") {
-                    Haptics.shared.tap()
-                    client.sendDockSwipeAction("right", onDisplayFrame: stream.displayFrame)
-                }
-
-                hudPill(icon: "rectangle.3.group", title: "调度") {
-                    Haptics.shared.tap()
-                    client.sendDockSwipeAction("up", onDisplayFrame: stream.displayFrame)
-                }
-            }
-            .padding(.horizontal, 2)
-        }
-    }
-
-    // MARK: - Non-Blocking Ultra-Slim Inline Keyboard Dock (Sits directly above iOS Keyboard!)
+    // MARK: - Non-Blocking Ultra-Slim Inline Keyboard Dock with Sticky Modifiers
 
     private var inlineKeyboardDock: some View {
         VStack(spacing: 6) {
@@ -812,13 +1392,16 @@ struct ScreenShareView: View {
                         .fill(Color.white.opacity(0.10))
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color(hex: "#32d74b").opacity(0.45), lineWidth: 0.9)
+                                .strokeBorder(
+                                    hasAnyStickyModifier ? Color(hex: "#ffd60a").opacity(0.8) : Color(hex: "#32d74b").opacity(0.45),
+                                    lineWidth: 0.9
+                                )
                         )
 
                     if inlineComposing.isEmpty {
-                        Text("实时打字 / 拼音（边看上方 Mac 画面）")
+                        Text(hasAnyStickyModifier ? "已锁定修饰键，按下字母即发送快捷键" : "实时打字 / 拼音 / 点键盘麦克风语音输入")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.42))
+                            .foregroundStyle(hasAnyStickyModifier ? Color(hex: "#ffd60a") : .white.opacity(0.45))
                             .padding(.horizontal, 10)
                             .allowsHitTesting(false)
                     } else {
@@ -835,15 +1418,22 @@ struct ScreenShareView: View {
                         shouldFocus: inlineKeyboardActive,
                         onCommitText: { committed in
                             inlineComposing = ""
-                            client.sendTypeText(committed, submit: false, directKeys: false)
+                            if hasAnyStickyModifier, committed.count == 1, let ch = committed.first,
+                               let keyName = mappedSingleCharKeyName(ch) {
+                                Haptics.shared.click()
+                                sendKeyWithStickyModifiers(keyName)
+                            } else {
+                                clearStickyModifiers()
+                                client.sendTypeText(committed, submit: false, directKeys: false)
+                            }
                         },
                         onBackspace: {
                             Haptics.shared.tick()
-                            client.sendKey("backspace")
+                            sendKeyWithStickyModifiers("backspace")
                         },
                         onReturn: {
                             Haptics.shared.tap()
-                            client.sendKey("return")
+                            sendKeyWithStickyModifiers("return")
                         },
                         onComposingChange: { marked in
                             inlineComposing = marked
@@ -855,17 +1445,18 @@ struct ScreenShareView: View {
 
                 inlineMiniButton("⌫") {
                     Haptics.shared.tick()
-                    client.sendKey("backspace")
+                    sendKeyWithStickyModifiers("backspace")
                 }
 
                 inlineMiniButton("⏎", accent: true) {
                     Haptics.shared.tap()
-                    client.sendKey("return")
+                    sendKeyWithStickyModifiers("return")
                 }
 
                 inlineMiniButton("整段") {
                     Haptics.shared.tap()
                     inlineKeyboardActive = false
+                    clearStickyModifiers()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                         showBatchKeyboardSheet = true
                     }
@@ -876,6 +1467,7 @@ struct ScreenShareView: View {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         inlineKeyboardActive = false
                         inlineComposing = ""
+                        clearStickyModifiers()
                     }
                 } label: {
                     Image(systemName: "keyboard.chevron.compact.down")
@@ -886,21 +1478,33 @@ struct ScreenShareView: View {
                 }
             }
 
-            // Row 2: Essential Mac keys & productivity shortcuts
+            // Row 2: Yosei-grade Sticky Modifier Bar (Esc · ⇥ · ⌃ ⌥ ⇧ ⌘ · ← ↑ ↓ → · Shortcuts)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    inlineShortcutKey("Esc", combo: "escape")
-                    inlineShortcutKey("Tab", combo: "tab")
-                    inlineShortcutKey("空格", combo: "space")
-                    inlineShortcutKey("←", combo: "left")
-                    inlineShortcutKey("↑", combo: "up")
-                    inlineShortcutKey("↓", combo: "down")
-                    inlineShortcutKey("→", combo: "right")
+                HStack(spacing: 5) {
+                    inlineDynamicKey("Esc", baseKey: "escape")
+                    inlineDynamicKey("⇥", baseKey: "tab")
+
+                    Divider().frame(height: 18).overlay(.white.opacity(0.18))
+
+                    stickyModifierButton("⌃", isOn: $stickyCtrl)
+                    stickyModifierButton("⌥", isOn: $stickyOpt)
+                    stickyModifierButton("⇧", isOn: $stickyShift)
+                    stickyModifierButton("⌘", isOn: $stickyCmd)
+
+                    Divider().frame(height: 18).overlay(.white.opacity(0.18))
+
+                    inlineDynamicKey("←", baseKey: "left")
+                    inlineDynamicKey("↑", baseKey: "up")
+                    inlineDynamicKey("↓", baseKey: "down")
+                    inlineDynamicKey("→", baseKey: "right")
+
+                    Divider().frame(height: 18).overlay(.white.opacity(0.18))
+
                     inlineShortcutKey("⌘Space", combo: "cmd+space")
-                    inlineShortcutKey("⌘A", combo: "cmd+a")
                     inlineShortcutKey("⌘C", combo: "cmd+c")
                     inlineShortcutKey("⌘V", combo: "cmd+v")
                     inlineShortcutKey("⌘Z", combo: "cmd+z")
+                    inlineShortcutKey("⌘A", combo: "cmd+a")
                     inlineShortcutKey("⌘Tab", combo: "cmd+tab")
                     inlineShortcutKey("⌘W", combo: "cmd+w")
                 }
@@ -908,9 +1512,39 @@ struct ScreenShareView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color(hex: "#10121a").opacity(0.96))
+        .background(Color(hex: "#0e1018").opacity(0.98))
         .overlay(alignment: .top) {
             Rectangle().fill(.white.opacity(0.12)).frame(height: 0.6)
+        }
+    }
+
+    private func stickyModifierButton(_ symbol: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            Haptics.shared.tick()
+            isOn.wrappedValue.toggle()
+        } label: {
+            Text(symbol)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(isOn.wrappedValue ? .black : .white.opacity(0.92))
+                .frame(minWidth: 34, minHeight: 30)
+                .background(
+                    isOn.wrappedValue ? Color(hex: "#32d74b") : Color.white.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+        }
+    }
+
+    private func inlineDynamicKey(_ title: String, baseKey: String) -> some View {
+        Button {
+            Haptics.shared.tick()
+            sendKeyWithStickyModifiers(baseKey)
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
@@ -1260,7 +1894,11 @@ struct ScreenVideoCanvas: UIViewRepresentable {
     var macPointerCaptureEnabled: Bool
     var accent: UIColor
     var resetZoomTick: Int
-    var onZoomChanged: (CGFloat) -> Void
+    var minimapPanTick: Int
+    var minimapPanCenter: CGPoint
+    var onViewportChanged: (CGFloat, CGRect) -> Void
+    var onViewportGestureEnded: (CGFloat, CGRect) -> Void
+    var onClearROI: () -> Void
     var onExitScreenShare: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1300,12 +1938,18 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             context.coordinator.lastResetTick = resetZoomTick
             uiView.resetZoomAnimated()
         }
+        if context.coordinator.lastMinimapPanTick != minimapPanTick {
+            context.coordinator.lastMinimapPanTick = minimapPanTick
+            uiView.panToNormalizedCenter(minimapPanCenter)
+        }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
         var parent: ScreenVideoCanvas
         weak var container: ScreenZoomContainerView?
         var lastResetTick: Int = 0
+        var lastMinimapPanTick: Int = 0
+        private var pinchTriggeredROIClear: Bool = false
 
         private var lastDirectDragSendTime: TimeInterval = 0
         private var directDragging: Bool = false
@@ -1339,13 +1983,48 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             container?.centerVideoInScrollView()
             container?.updateGestureEnablement(controlMode: parent.controlMode)
-            let scale = scrollView.zoomScale
-            DispatchQueue.main.async { [weak self] in
-                self?.parent.onZoomChanged(scale)
+            notifyViewportChanged()
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            if scrollView.zoomScale > 1.01 {
+                notifyViewportChanged()
             }
         }
 
-        // MARK: Coordinate Mapping (Video View -> Mac Quartz Point)
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate {
+                notifyViewportEnded()
+            }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            notifyViewportEnded()
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            notifyViewportEnded()
+        }
+
+        private func notifyViewportChanged() {
+            guard let container else { return }
+            let scale = container.scrollView.zoomScale
+            let norm = container.normalizedVisibleRect()
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onViewportChanged(scale, norm)
+            }
+        }
+
+        private func notifyViewportEnded() {
+            guard let container else { return }
+            let scale = container.scrollView.zoomScale
+            let norm = container.normalizedVisibleRect()
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onViewportGestureEnded(scale, norm)
+            }
+        }
+
+        // MARK: Coordinate Mapping (Video View -> Mac Quartz Point, ROI-Aware!)
 
         func macPoint(fromVideoPoint pt: CGPoint) -> CGPoint? {
             guard let container else { return nil }
@@ -1353,7 +2032,7 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             guard bounds.width > 1, bounds.height > 1 else { return nil }
             let u = max(0.0, min(1.0, pt.x / bounds.width))
             let v = max(0.0, min(1.0, pt.y / bounds.height))
-            let df = parent.stream.displayFrame
+            let df = parent.stream.activeROIDisplayFrame ?? parent.stream.displayFrame
             let mx = df.origin.x + u * df.size.width
             let my = df.origin.y + v * df.size.height
             return CGPoint(x: mx, y: my)
@@ -1507,6 +2186,7 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             let sv = container.scrollView
             pinchStartScale = sv.zoomScale
             pinchStartOffset = sv.contentOffset
+            pinchTriggeredROIClear = false
             let ptInVideo = container.convert(midpointInContainer, to: container.videoView)
             pinchAnchorInVideo = ptInVideo
         }
@@ -1514,6 +2194,16 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         func handleTwoFingerPinchChanged(scaleFactor: CGFloat, midpointInContainer: CGPoint) {
             guard let container else { return }
             let sv = container.scrollView
+            // Pinching inward while ROI High-DPI mode is active cleanly exits back to 1x full display!
+            if parent.stream.activeROIRect != nil && pinchStartScale <= 1.05 && scaleFactor < 0.84 {
+                if !pinchTriggeredROIClear {
+                    pinchTriggeredROIClear = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.parent.onClearROI()
+                    }
+                }
+                return
+            }
             let nextScale = max(sv.minimumZoomScale, min(sv.maximumZoomScale, pinchStartScale * scaleFactor))
             sv.zoomScale = nextScale
             container.centerVideoInScrollView()
@@ -1528,6 +2218,14 @@ struct ScreenVideoCanvas: UIViewRepresentable {
                     y: max(-sv.contentInset.top, min(maxOffY - sv.contentInset.bottom, targetY))
                 )
             }
+            notifyViewportChanged()
+        }
+
+        func handleTwoFingerPinchEnded() {
+            if !pinchTriggeredROIClear {
+                notifyViewportEnded()
+            }
+            pinchTriggeredROIClear = false
         }
 
         @objc func handleThreeFingerPan(_ g: UIPanGestureRecognizer) {
@@ -2115,6 +2813,9 @@ final class ScreenZoomContainerView: UIView {
         twoSmart.onPinchChanged = { [weak target] scale, mid in
             target?.handleTwoFingerPinchChanged(scaleFactor: scale, midpointInContainer: mid)
         }
+        twoSmart.onPinchEnded = { [weak target] in
+            target?.handleTwoFingerPinchEnded()
+        }
         addGestureRecognizer(twoSmart)
         twoFingerSmartGR = twoSmart
 
@@ -2164,7 +2865,41 @@ final class ScreenZoomContainerView: UIView {
     }
 
     func resetZoomAnimated() {
-        scrollView.setZoomScale(1.0, animated: true)
+        scrollView.setZoomScale(1.0, animated: false)
+        centerVideoInScrollView()
+    }
+
+    func normalizedVisibleRect() -> CGRect {
+        let vb = videoView.bounds
+        guard vb.width > 1, vb.height > 1 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let visibleInVideo = scrollView.convert(scrollView.bounds, to: videoView)
+        let clipped = visibleInVideo.intersection(vb)
+        guard !clipped.isNull, clipped.width > 0.5, clipped.height > 0.5 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let x = max(0.0, min(1.0, clipped.origin.x / vb.width))
+        let y = max(0.0, min(1.0, clipped.origin.y / vb.height))
+        let w = max(0.05, min(1.0 - x, clipped.size.width / vb.width))
+        let h = max(0.05, min(1.0 - y, clipped.size.height / vb.height))
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    func panToNormalizedCenter(_ normCenter: CGPoint) {
+        let cs = scrollView.contentSize
+        let sb = scrollView.bounds.size
+        guard cs.width > 1, cs.height > 1, scrollView.zoomScale > 1.02 else { return }
+        let targetX = normCenter.x * cs.width - sb.width * 0.5
+        let targetY = normCenter.y * cs.height - sb.height * 0.5
+        let minX = -scrollView.contentInset.left
+        let minY = -scrollView.contentInset.top
+        let maxX = max(minX, cs.width - sb.width + scrollView.contentInset.right)
+        let maxY = max(minY, cs.height - sb.height + scrollView.contentInset.bottom)
+        scrollView.contentOffset = CGPoint(
+            x: max(minX, min(maxX, targetX)),
+            y: max(minY, min(maxY, targetY))
+        )
     }
 
     override func layoutSubviews() {
@@ -2367,6 +3102,7 @@ final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
     var onScrollEnd: (() -> Void)?
     var onPinchBegan: ((CGPoint) -> Void)?
     var onPinchChanged: ((CGFloat, CGPoint) -> Void)?
+    var onPinchEnded: (() -> Void)?
 
     private enum Mode { case undecided, scroll, pinch }
     private var mode: Mode = .undecided
@@ -2492,9 +3228,13 @@ final class ScreenTwoFingerGestureRecognizer: UIGestureRecognizer {
     }
 
     private func finishAndCleanup(cancelled: Bool) {
+        let wasPinch = (mode == .pinch)
         if didEmitScroll {
             didEmitScroll = false
             onScrollEnd?()
+        }
+        if wasPinch {
+            onPinchEnded?()
         }
         trackedTouches.removeAll()
         if state == .began || state == .changed {

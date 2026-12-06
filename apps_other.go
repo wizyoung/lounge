@@ -1,0 +1,29 @@
+//go:build !darwin
+
+package main
+
+import "errors"
+
+type MacRunningApp struct {
+	PID      int32  `json:"pid"`
+	BundleID string `json:"bundleId"`
+	Name     string `json:"name"`
+	Active   bool   `json:"active"`
+	Icon     string `json:"icon,omitempty"`
+}
+
+func listRunningMacApps() []MacRunningApp { return nil }
+
+func activateRunningMacApp(int32, string) error {
+	return errors.New("仅在 macOS 上可用")
+}
+
+func moveAppMainWindowToDisplay(int32, string, uint32) error {
+	return errors.New("仅在 macOS 上可用")
+}
+
+func readSystemClipboardText() string { return "" }
+
+func writeSystemClipboardText(string) error {
+	return errors.New("仅在 macOS 上可用")
+}

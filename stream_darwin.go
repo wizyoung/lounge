@@ -903,17 +903,22 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			var req struct {
-				Cmd       string `json:"cmd"`
-				DisplayID int    `json:"displayId"`
-				MaxWidth  int    `json:"maxWidth"`
-				FPS       int    `json:"fps"`
-				Bitrate   int    `json:"bitrate"`
-				Enabled   bool   `json:"enabled"`
-				MuteMac   *bool  `json:"muteMac"`
-				Audio     *bool  `json:"audio"`
-				Privacy   *bool  `json:"privacy"`
-				Pts       uint64 `json:"pts"`
-				At        int64  `json:"at"`
+				Cmd       string  `json:"cmd"`
+				DisplayID int     `json:"displayId"`
+				MaxWidth  int     `json:"maxWidth"`
+				FPS       int     `json:"fps"`
+				Bitrate   int     `json:"bitrate"`
+				Enabled   bool    `json:"enabled"`
+				MuteMac   *bool   `json:"muteMac"`
+				Audio     *bool   `json:"audio"`
+				Privacy   *bool   `json:"privacy"`
+				Pts       uint64  `json:"pts"`
+				At        int64   `json:"at"`
+				X         float64 `json:"x"`
+				Y         float64 `json:"y"`
+				W         float64 `json:"w"`
+				H         float64 `json:"h"`
+				Epoch     int     `json:"epoch"`
 			}
 			if err := json.Unmarshal(data, &req); err != nil {
 				continue
@@ -929,6 +934,16 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				clean, _ := json.Marshal(map[string]any{
 					"cmd":     "privacy",
 					"enabled": req.Enabled,
+				})
+				sendHelperCmd(clean)
+			case "roi":
+				clean, _ := json.Marshal(map[string]any{
+					"cmd":   "roi",
+					"x":     req.X,
+					"y":     req.Y,
+					"w":     req.W,
+					"h":     req.H,
+					"epoch": req.Epoch,
 				})
 				sendHelperCmd(clean)
 			case "audio":

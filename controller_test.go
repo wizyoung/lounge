@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"net"
 	"net/http"
@@ -530,5 +531,65 @@ func TestPointerSmoothAndDisplayLockPersistence(t *testing.T) {
 	}
 	if inset.Y+inset.Height >= 0 {
 		t.Fatalf("inset %+v overlaps primary display Y>=0!", inset)
+	}
+}
+
+func TestRunningAppsAndClipboardAPI(t *testing.T) {
+	c := newTestController(t)
+	rs := &RemoteServer{
+		controller: c,
+		files:      fstest.MapFS{},
+		token:      "test-secret-token",
+		clients:    make(map[*wsClient]struct{}),
+	}
+	h := rs.handler()
+
+	// GET /api/apps must return 200 JSON with an apps array
+	req := httptest.NewRequest(http.MethodGet, "/api/apps", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/apps returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var appsResp struct {
+		Apps []MacRunningApp `json:"apps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &appsResp); err != nil {
+		t.Fatalf("decode /api/apps failed: %v", err)
+	}
+
+	// Preserve user's real macOS clipboard while testing GET & POST /api/clipboard round-trip
+	origClip := readSystemClipboardText()
+	defer func() {
+		if origClip != "" {
+			_ = writeSystemClipboardText(origClip)
+		}
+	}()
+
+	const testPayload = "Lounge-Clipboard-测试-2026"
+	postReq := httptest.NewRequest(http.MethodPost, "/api/clipboard", strings.NewReader(`{"text":"`+testPayload+`"}`))
+	postReq.Header.Set("Authorization", "Bearer test-secret-token")
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/clipboard returned %d: %s", postRec.Code, postRec.Body.String())
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/api/clipboard", nil)
+	getReq.Header.Set("Authorization", "Bearer test-secret-token")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/clipboard returned %d: %s", getRec.Code, getRec.Body.String())
+	}
+	var clipResp struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &clipResp); err != nil {
+		t.Fatalf("decode /api/clipboard failed: %v", err)
+	}
+	if clipResp.Text != testPayload {
+		t.Fatalf("clipboard round-trip mismatch: got %q want %q", clipResp.Text, testPayload)
 	}
 }
