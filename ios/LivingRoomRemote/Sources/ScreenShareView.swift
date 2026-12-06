@@ -31,10 +31,13 @@ struct ScreenShareView: View {
 
     @AppStorage("lr.screenShareDisplayID") private var savedScreenDisplayID: Int = 0
     @AppStorage("lr.screenShareROIEnabled") private var roiResamplingEnabled: Bool = false
+    @AppStorage("lr.screenShareVirtualDisplayBeta") private var virtualDisplayBetaDefault: Bool = false
     @StateObject private var stream = ScreenStreamClient()
     @State private var controlMode: ScreenControlMode = .directTouch
     @State private var zoomScale: CGFloat = 1.0
     @State private var viewportNormRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    @State private var stageViewportSize: CGSize = CGSize(width: 540, height: 1080)
+    @State private var virtualResizeTask: Task<Void, Never>? = nil
     @State private var minimapPanTick: Int = 0
     @State private var minimapPanCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @State private var roiDebounceTask: Task<Void, Never>? = nil
@@ -127,6 +130,7 @@ struct ScreenShareView: View {
             let targetHost = client.activeHost.isEmpty ? client.host : client.activeHost
             let targetPort = client.activePort > 0 ? client.activePort : client.tcpPort
             let initialDisplayID = resolveInitialScreenDisplayID()
+            let initialVirtualSize = preferredVirtualLogicalSize()
             stream.start(
                 host: targetHost,
                 port: targetPort,
@@ -134,13 +138,17 @@ struct ScreenShareView: View {
                 isPonte: client.activeTransport == .ponte,
                 displayID: initialDisplayID,
                 audio: initialAudioEnabled,
-                audioOnly: false
+                audioOnly: false,
+                virtualDisplay: virtualDisplayBetaDefault,
+                virtualSize: initialVirtualSize
             )
             startAppPolling()
         }
         .onDisappear {
             roiDebounceTask?.cancel()
             roiDebounceTask = nil
+            virtualResizeTask?.cancel()
+            virtualResizeTask = nil
             appPollTask?.cancel()
             appPollTask = nil
             inlineKeyboardActive = false
@@ -194,6 +202,20 @@ struct ScreenShareView: View {
         }
         .onChange(of: isLandscape) { _, _ in
             showRunningAppsTray = false
+        }
+        .onChange(of: stageViewportSize) { _, newSize in
+            guard stream.virtualDisplayRequested, newSize.width >= 200, newSize.height >= 200 else { return }
+            virtualResizeTask?.cancel()
+            virtualResizeTask = Task {
+                try? await Task.sleep(for: .milliseconds(380))
+                guard !Task.isCancelled else { return }
+                stream.updateVirtualDisplaySize(preferredVirtualLogicalSize(for: newSize))
+            }
+        }
+        .onChange(of: stream.virtualDisplayNotice) { _, notice in
+            if let notice, !notice.isEmpty {
+                client.showToast(notice)
+            }
         }
         .sheet(isPresented: $showBatchKeyboardSheet) {
             RemoteKeyboardSheet(initialTarget: client.interaction.input, onOpenSiteSearch: {
@@ -370,6 +392,21 @@ struct ScreenShareView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        if geo.size.width > 100 && geo.size.height > 100 {
+                            stageViewportSize = geo.size
+                        }
+                    }
+                    .onChange(of: geo.size) { _, newVal in
+                        if newVal.width > 100 && newVal.height > 100 {
+                            stageViewportSize = newVal
+                        }
+                    }
+            }
+        )
         .clipped()
     }
 
@@ -471,10 +508,8 @@ struct ScreenShareView: View {
             .accessibilityLabel(controlMode.title)
             #endif
 
-            // Prominent Display Picker pill (Built-in <-> External TV)
-            if stream.displays.count > 1 {
-                displaySwitcherMenu(compact: false)
-            }
+            // Prominent Display Picker pill (Physical Displays + Beta Virtual Display)
+            displaySwitcherMenu(compact: false)
 
             // Bidirectional Clipboard Menu
             clipboardActionMenu(compact: true)
@@ -704,9 +739,7 @@ struct ScreenShareView: View {
         VStack(spacing: 12) {
             clipboardActionMenu(compact: true)
 
-            if stream.displays.count > 1 {
-                displaySwitcherMenu(compact: true)
-            }
+            displaySwitcherMenu(compact: true)
 
             Button {
                 Haptics.shared.click()
@@ -787,10 +820,25 @@ struct ScreenShareView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 10)
                 } else {
+                    if stream.virtualDisplayActive {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("点应用拉到手机屏")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(Color(hex: "#64d2ff"))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color(hex: "#64d2ff").opacity(0.14), in: Capsule())
+                    }
                     ForEach(client.runningApps) { app in
                         Button {
                             Haptics.shared.tap()
-                            Task { await client.activateRunningApp(app) }
+                            let targetVirtual = stream.virtualDisplayActive && stream.virtualDisplayID > 0
+                                ? stream.virtualDisplayID
+                                : nil
+                            Task { await client.activateRunningApp(app, moveToDisplayID: targetVirtual) }
                         } label: {
                             HStack(spacing: 6) {
                                 macAppIconView(app, size: 22)
@@ -886,17 +934,40 @@ struct ScreenShareView: View {
     }
 
     private func displaySwitcherMenu(compact: Bool) -> some View {
-        Menu {
-            ForEach(stream.displays) { d in
+        let physicalDisplays = stream.displays.filter { $0.isVirtual != true }
+        return Menu {
+            Section("实体显示器") {
+                ForEach(physicalDisplays) { d in
+                    Button {
+                        Haptics.shared.tap()
+                        savedScreenDisplayID = d.id
+                        stream.switchDisplay(d.id)
+                    } label: {
+                        HStack {
+                            Image(systemName: d.isBuiltIn ? "laptopcomputer" : "tv")
+                            Text("\(displayDisplayName(d)) (\(d.width)×\(d.height))")
+                            if !stream.virtualDisplayActive && d.id == stream.activeDisplayID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("手机专属扩展屏（实验功能）") {
                 Button {
-                    Haptics.shared.tap()
-                    savedScreenDisplayID = d.id
-                    stream.switchDisplay(d.id)
+                    Haptics.shared.click()
+                    if stream.virtualDisplayActive {
+                        let fallbackID = physicalDisplays.first(where: { $0.isBuiltIn })?.id ?? physicalDisplays.first?.id ?? 0
+                        stream.switchDisplay(fallbackID)
+                    } else {
+                        stream.setVirtualDisplay(enabled: true, viewportSize: preferredVirtualLogicalSize())
+                    }
                 } label: {
                     HStack {
-                        Image(systemName: d.isBuiltIn ? "laptopcomputer" : "tv")
-                        Text("\(displayDisplayName(d)) (\(d.width)×\(d.height))")
-                        if d.id == stream.activeDisplayID {
+                        Image(systemName: "iphone.gen3")
+                        Text("手机专属虚拟屏 · BETA（满屏无黑边）")
+                        if stream.virtualDisplayActive {
                             Image(systemName: "checkmark")
                         }
                     }
@@ -904,31 +975,61 @@ struct ScreenShareView: View {
             }
         } label: {
             if compact {
-                Image(systemName: activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv")
+                Image(systemName: stream.virtualDisplayActive ? "iphone.gen3" : (activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv"))
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(stream.virtualDisplayActive ? .black : .white)
                     .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.10), in: Circle())
+                    .background(stream.virtualDisplayActive ? Color(hex: "#64d2ff") : Color.white.opacity(0.10), in: Circle())
             } else {
                 HStack(spacing: 4) {
-                    Image(systemName: activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv")
+                    Image(systemName: stream.virtualDisplayActive ? "iphone.gen3" : (activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv"))
                         .font(.system(size: 11, weight: .semibold))
-                    Text(activeStreamDisplayShortTitle)
+                    Text(stream.virtualDisplayActive ? "虚拟屏" : activeStreamDisplayShortTitle)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.secondary)
+                    if stream.virtualDisplayActive {
+                        Text("BETA")
+                            .font(.system(size: 8.5, weight: .heavy))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.white.opacity(0.92), in: Capsule())
+                    } else {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(stream.virtualDisplayActive ? .black : .white)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6.5)
-                .background(Color.white.opacity(0.10), in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.7))
+                .background(stream.virtualDisplayActive ? Color(hex: "#64d2ff") : Color.white.opacity(0.10), in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(stream.virtualDisplayActive ? 0.0 : 0.14), lineWidth: 0.7))
             }
         }
         .accessibilityLabel("切换显示器")
+    }
+
+    private func preferredVirtualLogicalSize(for customStage: CGSize? = nil) -> CGSize {
+        let base: CGSize
+        if let customStage, customStage.width > 120, customStage.height > 120 {
+            base = customStage
+        } else if stageViewportSize.width > 120 && stageViewportSize.height > 120 {
+            base = stageViewportSize
+        } else {
+            let bounds = UIScreen.main.bounds.size
+            base = isLandscape
+                ? CGSize(width: max(bounds.width, bounds.height) - 96, height: min(bounds.width, bounds.height))
+                : CGSize(width: min(bounds.width, bounds.height), height: max(bounds.width, bounds.height) - 140)
+        }
+        // Scale to >= 540pt short edge so macOS renders a genuine 2x Retina HiDPI virtual display
+        let minShort: CGFloat = 540
+        let shortEdge = max(1, min(base.width, base.height))
+        let factor = max(1.0, minShort / shortEdge)
+        let w = max(540, min(1600, (base.width * factor).rounded()))
+        let h = max(540, min(1600, (base.height * factor).rounded()))
+        return CGSize(width: w, height: h)
     }
 
     private func clipboardActionMenu(compact: Bool) -> some View {
@@ -1150,7 +1251,10 @@ struct ScreenShareView: View {
                     .onChanged { value in
                         let cx = max(0.0, min(1.0, value.location.x / mapW))
                         let cy = max(0.0, min(1.0, value.location.y / mapH))
-                        if let roi = stream.activeROIRect {
+                        if stream.virtualDisplayActive {
+                statRow("虚拟扩展屏", "已启用 BETA（断开即销毁，零残留幽灵屏）")
+            }
+            if let roi = stream.activeROIRect {
                             // Shift ROI window smoothly to drag target
                             let nx = max(0.0, min(1.0 - roi.width, cx - roi.width * 0.5))
                             let ny = max(0.0, min(1.0 - roi.height, cy - roi.height * 0.5))
@@ -1334,6 +1438,9 @@ struct ScreenShareView: View {
                 statRow("实时码率", String(format: "%.2f Mbps（上限 %.1f Mbps）", stream.liveMbps, maxMbps))
                 statRow("音频投屏", stream.audioEnabled ? "48kHz AAC 手机发声 · 音画同步（Mac 已静音）" : "未开启（Mac 扬声器发声）")
                 statRow("连接通道", transportInspectorText)
+            if stream.virtualDisplayActive {
+                statRow("虚拟扩展屏", "已启用 BETA（断开即销毁，零残留幽灵屏）")
+            }
             if let roi = stream.activeROIRect {
                 statRow("局部超清", String(format: "已启用 (%.0f%% × %.0f%% 原始像素重采样)", roi.width * 100, roi.height * 100))
             }

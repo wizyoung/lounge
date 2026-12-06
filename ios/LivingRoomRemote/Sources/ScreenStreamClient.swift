@@ -67,6 +67,7 @@ struct StreamDisplayInfo: Identifiable, Codable, Equatable {
     let y: Double
     let isMain: Bool
     let isBuiltIn: Bool
+    let isVirtual: Bool?
 }
 
 enum ScreenStreamStatus: Equatable {
@@ -145,11 +146,16 @@ final class ScreenStreamClient: ObservableObject {
     @Published var audioEnabled: Bool = false
     @Published var audioOnlyMode: Bool = false
     @Published var privacyEnabled: Bool = false
+    @Published var virtualDisplayActive: Bool = false
+    @Published var virtualDisplayID: Int = 0
+    @Published var virtualDisplayRequested: Bool = false
+    @Published var virtualDisplayNotice: String? = nil
     @Published var activeROIRect: CGRect? = nil
     @Published var activeROIDisplayFrame: CGRect? = nil
     @Published var lastErrorDetail: String? = nil
 
     private var roiEpoch: Int = 0
+    private var virtualLogicalSize: CGSize = CGSize(width: 540, height: 1080)
 
     // Dedicated high-priority decode queue; never blocks SwiftUI main thread
     private let decodeQueue = DispatchQueue(label: "livingroom.screen.decode", qos: .userInteractive)
@@ -212,7 +218,9 @@ final class ScreenStreamClient: ObservableObject {
         isPonte: Bool,
         displayID: Int = 0,
         audio: Bool = false,
-        audioOnly: Bool = false
+        audioOnly: Bool = false,
+        virtualDisplay: Bool = false,
+        virtualSize: CGSize = CGSize(width: 540, height: 1080)
     ) {
         stop()
         self.host = host
@@ -222,6 +230,11 @@ final class ScreenStreamClient: ObservableObject {
         self.quality = isPonte ? .smooth : .hd
         self.audioOnlyMode = audioOnly
         self.audioEnabled = audioOnly || audio
+        self.virtualDisplayRequested = !audioOnly && virtualDisplay
+        if virtualSize.width >= 200 && virtualSize.height >= 200 {
+            self.virtualLogicalSize = virtualSize
+        }
+        self.virtualDisplayNotice = nil
         self.isActive = true
         self.reconnectAttempt = 0
         self.lastErrorDetail = nil
@@ -330,6 +343,10 @@ final class ScreenStreamClient: ObservableObject {
         audioEnabled = false
         audioOnlyMode = false
         privacyEnabled = false
+        virtualDisplayActive = false
+        virtualDisplayID = 0
+        virtualDisplayRequested = false
+        virtualDisplayNotice = nil
         activeROIRect = nil
         activeROIDisplayFrame = nil
         roiEpoch += 1
@@ -389,8 +406,11 @@ final class ScreenStreamClient: ObservableObject {
     }
 
     func switchDisplay(_ displayID: Int) {
-        guard displayID != activeDisplayID else { return }
+        guard displayID != activeDisplayID || virtualDisplayRequested || virtualDisplayActive else { return }
         activeDisplayID = displayID
+        virtualDisplayRequested = false
+        virtualDisplayActive = false
+        virtualDisplayID = 0
         activeROIRect = nil
         activeROIDisplayFrame = nil
         roiEpoch += 1
@@ -403,6 +423,51 @@ final class ScreenStreamClient: ObservableObject {
             sendConfig()
         } else if isActive {
             reconnectNow()
+        }
+    }
+
+    /// Toggles the Beta Dynamic Virtual Display (`CGVirtualDisplay`) sized to match the phone's exact viewport.
+    func setVirtualDisplay(enabled: Bool, viewportSize: CGSize) {
+        guard !audioOnlyMode else { return }
+        if viewportSize.width >= 200 && viewportSize.height >= 200 {
+            virtualLogicalSize = viewportSize
+        }
+        virtualDisplayRequested = enabled
+        virtualDisplayNotice = nil
+        activeROIRect = nil
+        activeROIDisplayFrame = nil
+        roiEpoch += 1
+        let state = decodeState
+        decodeQueue.async {
+            state.resetPacing()
+            state.waitingForKeyframe = true
+        }
+        if case .streaming = status {
+            sendConfig()
+        } else if isActive {
+            reconnectNow()
+        }
+    }
+
+    /// Updates virtual display orientation/dimensions dynamically (e.g., portrait <-> landscape rotation).
+    func updateVirtualDisplaySize(_ viewportSize: CGSize) {
+        guard virtualDisplayRequested, !audioOnlyMode, viewportSize.width >= 200, viewportSize.height >= 200 else { return }
+        let oldW = Int(virtualLogicalSize.width.rounded())
+        let oldH = Int(virtualLogicalSize.height.rounded())
+        let newW = Int(viewportSize.width.rounded())
+        let newH = Int(viewportSize.height.rounded())
+        guard abs(oldW - newW) >= 24 || abs(oldH - newH) >= 24 else { return }
+        virtualLogicalSize = viewportSize
+        activeROIRect = nil
+        activeROIDisplayFrame = nil
+        roiEpoch += 1
+        if case .streaming = status {
+            let state = decodeState
+            decodeQueue.async {
+                state.resetPacing()
+                state.waitingForKeyframe = true
+            }
+            sendConfig()
         }
     }
 
@@ -439,7 +504,7 @@ final class ScreenStreamClient: ObservableObject {
     }
 
     private func sendConfig() {
-        sendControl([
+        var payload: [String: Any] = [
             "cmd": "config",
             "displayId": activeDisplayID,
             "maxWidth": quality.maxWidth,
@@ -448,7 +513,14 @@ final class ScreenStreamClient: ObservableObject {
             "audio": audioEnabled,
             "muteMac": audioEnabled,
             "privacy": privacyEnabled,
-        ])
+            "virtual": virtualDisplayRequested,
+        ]
+        if virtualDisplayRequested {
+            payload["virtualWidth"] = max(320, min(2560, Int(virtualLogicalSize.width.rounded())))
+            payload["virtualHeight"] = max(320, min(2560, Int(virtualLogicalSize.height.rounded())))
+            payload["virtualScale"] = 2
+        }
+        sendControl(payload)
     }
 
     private func sendControl(_ obj: [String: Any]) {
@@ -524,8 +596,16 @@ final class ScreenStreamClient: ObservableObject {
         }
         if audioOnlyMode {
             qItems.append(URLQueryItem(name: "audioOnly", value: "1"))
-        } else if privacyEnabled {
-            qItems.append(URLQueryItem(name: "privacy", value: "1"))
+        } else {
+            if privacyEnabled {
+                qItems.append(URLQueryItem(name: "privacy", value: "1"))
+            }
+            if virtualDisplayRequested {
+                qItems.append(URLQueryItem(name: "virtual", value: "1"))
+                qItems.append(URLQueryItem(name: "vw", value: "\(max(320, min(2560, Int(virtualLogicalSize.width.rounded()))))"))
+                qItems.append(URLQueryItem(name: "vh", value: "\(max(320, min(2560, Int(virtualLogicalSize.height.rounded()))))"))
+                qItems.append(URLQueryItem(name: "vs", value: "2"))
+            }
         }
         comps.queryItems = qItems
         guard let url = comps.url else {
@@ -787,6 +867,8 @@ final class ScreenStreamClient: ObservableObject {
             let codecRaw = (obj["codec"] as? String)?.lowercased() ?? "hevc"
             let codecName = codecRaw == "hevc" ? "H.265" : "H.264"
             let privacyState = (obj["privacy"] as? Bool)
+            let vActive = (obj["virtualDisplayActive"] as? Bool) ?? false
+            let vID = (obj["virtualDisplayId"] as? NSNumber)?.intValue ?? 0
             decodeState.targetFPS = max(15, min(60, fpsVal))
 
             var parsedDisplays: [StreamDisplayInfo] = []
@@ -802,6 +884,8 @@ final class ScreenStreamClient: ObservableObject {
                 if let p = privacyState {
                     self.privacyEnabled = p
                 }
+                self.virtualDisplayActive = vActive
+                self.virtualDisplayID = vID
                 if w > 10 && h > 10 {
                     self.videoSize = CGSize(width: w, height: h)
                 }
@@ -837,6 +921,15 @@ final class ScreenStreamClient: ObservableObject {
                 } else {
                     self.activeROIRect = nil
                     self.activeROIDisplayFrame = nil
+                }
+            }
+        } else if msgType == "virtual_notice" {
+            let msg = (obj["message"] as? String) ?? ""
+            Task { @MainActor in
+                self.virtualDisplayActive = false
+                self.virtualDisplayRequested = false
+                if !msg.isEmpty {
+                    self.virtualDisplayNotice = msg
                 }
             }
         } else if msgType == "privacy" {

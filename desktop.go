@@ -1758,32 +1758,37 @@ func (d *desktop) moveToDisplay(displayID int64) {
 	}
 }
 
+func isLoungeVirtualDisplayLabel(label string) bool {
+	return strings.Contains(strings.ToLower(label), "lounge virtual")
+}
+
 func (d *desktop) pickDisplay(displays []mygo.Display, preferredID int64, preferredLabel string) mygo.Display {
 	if len(displays) == 0 {
 		return mygo.Screen.PrimaryDisplay()
 	}
 	if preferredID != 0 {
 		for _, disp := range displays {
-			if disp.ID == preferredID {
+			if disp.ID == preferredID && !isLoungeVirtualDisplayLabel(disp.Label) {
 				return disp
 			}
 		}
 	}
 	if trimmed := strings.TrimSpace(preferredLabel); trimmed != "" {
 		for _, disp := range displays {
-			if strings.EqualFold(strings.TrimSpace(disp.Label), trimmed) {
+			if strings.EqualFold(strings.TrimSpace(disp.Label), trimmed) && !isLoungeVirtualDisplayLabel(disp.Label) {
 				return disp
 			}
 		}
 	}
-	// Prefer an external display (TV) automatically if one is connected.
+	// Prefer a real physical external display (TV) automatically if one is connected.
+	// Never hijack the transient phone-only Lounge Virtual Display!
 	for _, disp := range displays {
-		if !disp.Internal {
+		if !disp.Internal && !isLoungeVirtualDisplayLabel(disp.Label) {
 			return disp
 		}
 	}
 	for _, disp := range displays {
-		if disp.Primary {
+		if disp.Primary && !isLoungeVirtualDisplayLabel(disp.Label) {
 			return disp
 		}
 	}
@@ -1795,6 +1800,9 @@ func (d *desktop) syncDisplays() {
 	out := make([]DisplayInfo, 0, len(raw))
 	for i, disp := range raw {
 		label := strings.TrimSpace(disp.Label)
+		if isLoungeVirtualDisplayLabel(label) {
+			continue
+		}
 		if label == "" {
 			if disp.Internal {
 				label = "Mac 内置屏幕"

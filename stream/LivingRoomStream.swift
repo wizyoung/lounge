@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import ObjectiveC.runtime
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -76,6 +77,192 @@ struct StreamParams {
     var audio: Bool = false
     var audioOnly: Bool = false
     var privacy: Bool = false
+    var virtualDisplay: Bool = false
+    var virtualWidth: Int = 540
+    var virtualHeight: Int = 1080
+    var virtualScale: Int = 2
+}
+
+// MARK: - Beta Dynamic Virtual Display (CGVirtualDisplay, Process-Bound Zero-Ghost Lifecycle)
+
+private final class VirtualDisplayController {
+    private let lock = NSLock()
+    private let dispQueue = DispatchQueue(label: "livingroom.stream.virtualdisplay", qos: .userInteractive)
+    private var displayObj: AnyObject?
+    private var currentDisplayID: CGDirectDisplayID = 0
+    private var currentW: UInt32 = 0
+    private var currentH: UInt32 = 0
+    private var currentHiDPI: Bool = true
+
+    var activeDisplayID: CGDirectDisplayID {
+        lock.withLock { currentDisplayID }
+    }
+
+    var isActive: Bool {
+        lock.withLock { displayObj != nil && currentDisplayID != 0 }
+    }
+
+    /// Normalizes a phone viewport size to a macOS desktop-GUI-usable HiDPI logical resolution
+    /// (minimum short edge 540pt so macOS menu bar & apps render cleanly and CGCompleteDisplayConfiguration succeeds).
+    static func normalizedLogicalSize(width rawW: Int, height rawH: Int) -> (UInt32, UInt32) {
+        let wIn = Double(max(320, min(2560, rawW)))
+        let hIn = Double(max(320, min(2560, rawH)))
+        let minShort = 540.0
+        let maxLong = 1600.0
+        var w = wIn
+        var h = hIn
+        let shortEdge = min(w, h)
+        if shortEdge < minShort {
+            let factor = minShort / shortEdge
+            w *= factor
+            h *= factor
+        }
+        let longEdge = max(w, h)
+        if longEdge > maxLong {
+            let factor = maxLong / longEdge
+            w *= factor
+            h *= factor
+        }
+        let finalW = UInt32(max(540, (Int(w.rounded()) / 2) * 2))
+        let finalH = UInt32(max(540, (Int(h.rounded()) / 2) * 2))
+        return (finalW, finalH)
+    }
+
+    func ensureDisplay(requestedWidth: Int, requestedHeight: Int, scale: Int) -> CGDirectDisplayID? {
+        let (logicalW, logicalH) = Self.normalizedLogicalSize(width: requestedWidth, height: requestedHeight)
+        let hiDPI = scale >= 2
+
+        let reuseID: CGDirectDisplayID? = lock.withLock {
+            if displayObj != nil, currentDisplayID != 0,
+               currentW == logicalW, currentH == logicalH, currentHiDPI == hiDPI {
+                let bounds = CGDisplayBounds(currentDisplayID)
+                if bounds.width >= 300 && bounds.height >= 300 {
+                    return currentDisplayID
+                }
+            }
+            return nil
+        }
+        if let reuseID {
+            return reuseID
+        }
+
+        // Destroy any previous virtual display cleanly (balanced ARC release) before creating a fresh geometry
+        teardown()
+
+        guard let msgSend = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend"),
+              let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
+              let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type,
+              let settCls = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
+              let modeCls = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type else {
+            return nil
+        }
+
+        typealias SetObjFn = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        typealias SetUIntFn = @convention(c) (AnyObject, Selector, UInt32) -> Void
+        typealias SetSizeFn = @convention(c) (AnyObject, Selector, CGSize) -> Void
+        typealias SetPointFn = @convention(c) (AnyObject, Selector, CGPoint) -> Void
+        typealias AllocRawFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
+        typealias InitDescRawFn = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> UnsafeMutableRawPointer?
+        typealias InitModeRawFn = @convention(c) (UnsafeMutableRawPointer, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer?
+        typealias ApplyFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        typealias GetUIntFn = @convention(c) (AnyObject, Selector) -> UInt32
+
+        let setObj = unsafeBitCast(msgSend, to: SetObjFn.self)
+        let setUInt = unsafeBitCast(msgSend, to: SetUIntFn.self)
+        let setSize = unsafeBitCast(msgSend, to: SetSizeFn.self)
+        let setPoint = unsafeBitCast(msgSend, to: SetPointFn.self)
+        let allocRaw = unsafeBitCast(msgSend, to: AllocRawFn.self)
+        let initDescRaw = unsafeBitCast(msgSend, to: InitDescRawFn.self)
+        let initModeRaw = unsafeBitCast(msgSend, to: InitModeRawFn.self)
+        let applySett = unsafeBitCast(msgSend, to: ApplyFn.self)
+        let getUInt = unsafeBitCast(msgSend, to: GetUIntFn.self)
+
+        let maxPx = max(3840, max(logicalW, logicalH) * (hiDPI ? 2 : 1))
+        let desc = descCls.init()
+        setObj(desc, sel_registerName("setName:"), "Lounge Virtual Display" as NSString)
+        setObj(desc, sel_registerName("setQueue:"), dispQueue)
+        setUInt(desc, sel_registerName("setMaxPixelsWide:"), maxPx)
+        setUInt(desc, sel_registerName("setMaxPixelsHigh:"), maxPx)
+        setSize(desc, sel_registerName("setSizeInMillimeters:"), CGSize(width: Double(logicalW) * 0.16, height: Double(logicalH) * 0.16))
+        setUInt(desc, sel_registerName("setVendorID:"), 0x1337)
+        setUInt(desc, sel_registerName("setProductID:"), 0x4C4F)
+        setUInt(desc, sel_registerName("setSerialNum:"), UInt32(truncatingIfNeeded: getpid()))
+        setPoint(desc, sel_registerName("setRedPrimary:"), CGPoint(x: 0.64, y: 0.33))
+        setPoint(desc, sel_registerName("setGreenPrimary:"), CGPoint(x: 0.30, y: 0.60))
+        setPoint(desc, sel_registerName("setBluePrimary:"), CGPoint(x: 0.15, y: 0.06))
+        setPoint(desc, sel_registerName("setWhitePoint:"), CGPoint(x: 0.3127, y: 0.3290))
+
+        guard let rawDisp = allocRaw(dispCls, sel_registerName("alloc")),
+              let initDisp = initDescRaw(rawDisp, sel_registerName("initWithDescriptor:"), desc) else {
+            return nil
+        }
+        // takeRetainedValue balances alloc/init +1 ownership so releasing displayObj destroys the display immediately!
+        let vdisp = Unmanaged<AnyObject>.fromOpaque(initDisp).takeRetainedValue()
+
+        guard let rawMode = allocRaw(modeCls, sel_registerName("alloc")),
+              let initMode = initModeRaw(rawMode, sel_registerName("initWithWidth:height:refreshRate:"), logicalW, logicalH, 60.0) else {
+            return nil
+        }
+        let mode = Unmanaged<AnyObject>.fromOpaque(initMode).takeRetainedValue()
+
+        let settings = settCls.init()
+        setUInt(settings, sel_registerName("setHiDPI:"), hiDPI ? 1 : 0)
+        setObj(settings, sel_registerName("setModes:"), [mode] as NSArray)
+        guard applySett(vdisp, sel_registerName("applySettings:"), settings) else {
+            return nil
+        }
+
+        let did = getUInt(vdisp, sel_registerName("displayID"))
+        guard did != 0 else { return nil }
+
+        // Wait briefly for WindowServer to bring the virtual display online, then select the exact 2x HiDPI mode
+        for _ in 0..<25 {
+            let b = CGDisplayBounds(did)
+            if b.width >= 300 && b.height >= 300 {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.04)
+        }
+
+        if hiDPI {
+            let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            if let allModes = CGDisplayCopyAllDisplayModes(did, opts) as? [CGDisplayMode] {
+                if let exactHiDPI = allModes.first(where: {
+                    $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth == Int(logicalW * 2) && $0.isUsableForDesktopGUI()
+                }) ?? allModes.first(where: {
+                    $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth >= Int(logicalW * 2)
+                }) {
+                    var cfg: CGDisplayConfigRef?
+                    if CGBeginDisplayConfiguration(&cfg) == .success {
+                        _ = CGConfigureDisplayWithDisplayMode(cfg, did, exactHiDPI, nil)
+                        _ = CGCompleteDisplayConfiguration(cfg, .forSession)
+                        Thread.sleep(forTimeInterval: 0.12)
+                    }
+                }
+            }
+        }
+
+        lock.withLock {
+            displayObj = vdisp
+            currentDisplayID = did
+            currentW = logicalW
+            currentH = logicalH
+            currentHiDPI = hiDPI
+        }
+        return did
+    }
+
+    func teardown() {
+        let old: AnyObject? = lock.withLock {
+            let o = displayObj
+            displayObj = nil
+            currentDisplayID = 0
+            currentW = 0
+            currentH = 0
+            return o
+        }
+        _ = old // released immediately upon leaving scope
+    }
 }
 
 // MARK: - Privacy Curtain (Non-Occluding Excluded Black Windows + Gamma Blackout + Lock-Before-Uncover)
@@ -476,6 +663,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var compressionSession: VTCompressionSession?
     private var audioEncoder: AudioAACEncoder?
     private let privacyCurtain = PrivacyCurtain()
+    private let virtualDisplay = VirtualDisplayController()
     private var currentParams = StreamParams()
     private var encodeWidth: Int = 0
     private var encodeHeight: Int = 0
@@ -523,6 +711,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 || next.fps != currentParams.fps
                 || next.audio != currentParams.audio
                 || next.audioOnly != currentParams.audioOnly
+                || next.virtualDisplay != currentParams.virtualDisplay
+                || (next.virtualDisplay && (next.virtualWidth != currentParams.virtualWidth
+                    || next.virtualHeight != currentParams.virtualHeight
+                    || next.virtualScale != currentParams.virtualScale))
             let brChanged = next.bitrate != currentParams.bitrate
             currentParams = next
             return (restart, brChanged)
@@ -753,6 +945,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         Task {
             self.privacyCurtain.teardownSafely(lockIfActive: true)
             await self.stopInternal()
+            self.virtualDisplay.teardown()
             Darwin.exit(0)
         }
     }
@@ -764,7 +957,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         out.bitrate = max(500_000, min(25_000_000, out.bitrate))
         if out.audioOnly {
             out.audio = true
+            out.virtualDisplay = false
         }
+        out.virtualWidth = max(320, min(2560, out.virtualWidth))
+        out.virtualHeight = max(320, min(2560, out.virtualHeight))
+        out.virtualScale = max(1, min(2, out.virtualScale))
         return out
     }
 
@@ -813,7 +1010,37 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func startCaptureAsync() async {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let params: StreamParams = stateLock.withLock { currentParams }
+            var virtualID: CGDirectDisplayID = 0
+            if params.virtualDisplay && !params.audioOnly {
+                if let vid = virtualDisplay.ensureDisplay(
+                    requestedWidth: params.virtualWidth,
+                    requestedHeight: params.virtualHeight,
+                    scale: params.virtualScale
+                ) {
+                    virtualID = vid
+                } else {
+                    sendJSON([
+                        "type": "virtual_notice",
+                        "ok": false,
+                        "message": "当前 macOS 无法创建虚拟显示器，已自动回退到实体屏幕。",
+                    ])
+                }
+            } else {
+                virtualDisplay.teardown()
+            }
+
+            var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if virtualID != 0 && !content.displays.contains(where: { $0.displayID == virtualID }) {
+                for _ in 0..<18 {
+                    try? await Task.sleep(nanoseconds: 70_000_000)
+                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    if content.displays.contains(where: { $0.displayID == virtualID }) {
+                        break
+                    }
+                }
+            }
+
             let displays = content.displays
             guard !displays.isEmpty else {
                 sendError(code: "no_display", message: "未检测到可用的 Mac 显示器")
@@ -821,10 +1048,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
 
             let mainID = CGMainDisplayID()
-            let params: StreamParams = stateLock.withLock { currentParams }
 
             let targetDisplay: SCDisplay
-            if params.displayID != 0, let matched = displays.first(where: { $0.displayID == params.displayID }) {
+            var isVirtualActive = false
+            if virtualID != 0, let matchedVirtual = displays.first(where: { $0.displayID == virtualID }) {
+                targetDisplay = matchedVirtual
+                isVirtualActive = true
+            } else if params.displayID != 0, let matched = displays.first(where: { $0.displayID == params.displayID }) {
                 targetDisplay = matched
             } else if let main = displays.first(where: { $0.displayID == mainID }) {
                 targetDisplay = main
@@ -952,10 +1182,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
 
+            let activeVID = virtualDisplay.activeDisplayID
             let displayMetas: [[String: Any]] = displays.enumerated().map { idx, d in
                 let f = d.frame
                 let isBuiltIn = CGDisplayIsBuiltin(d.displayID) != 0
-                let label = isBuiltIn ? "Mac 内置屏幕" : "外接显示器 \(idx + 1)"
+                let isVirtual = (activeVID != 0 && d.displayID == activeVID)
+                let label = isVirtual ? "手机专属虚拟屏 (Beta)" : (isBuiltIn ? "Mac 内置屏幕" : "外接显示器 \(idx + 1)")
                 return [
                     "id": d.displayID,
                     "label": label,
@@ -965,6 +1197,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                     "y": f.origin.y,
                     "isMain": d.displayID == mainID,
                     "isBuiltIn": isBuiltIn,
+                    "isVirtual": isVirtual,
                 ]
             }
 
@@ -975,6 +1208,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 "audio": params.audio,
                 "audioOnly": params.audioOnly,
                 "privacy": privacyCurtain.isEnabled,
+                "virtualDisplayActive": isVirtualActive,
+                "virtualDisplayId": isVirtualActive ? targetDisplay.displayID : 0,
                 "displayId": targetDisplay.displayID,
                 "width": targetW,
                 "height": targetH,
@@ -1375,6 +1610,14 @@ while i < args.count {
         initialParams.audio = true
     case "--privacy":
         initialParams.privacy = true
+    case "--virtual-display":
+        initialParams.virtualDisplay = true
+    case "--virtual-width":
+        if i + 1 < args.count, let v = Int(args[i + 1]) { initialParams.virtualWidth = v; i += 1 }
+    case "--virtual-height":
+        if i + 1 < args.count, let v = Int(args[i + 1]) { initialParams.virtualHeight = v; i += 1 }
+    case "--virtual-scale":
+        if i + 1 < args.count, let v = Int(args[i + 1]) { initialParams.virtualScale = v; i += 1 }
     case "--display":
         if i + 1 < args.count, let v = UInt32(args[i + 1]) { initialParams.displayID = v; i += 1 }
     case "--max-width":
@@ -1444,6 +1687,10 @@ DispatchQueue.global(qos: .userInteractive).async {
             if let b = obj["bitrate"] as? NSNumber { next.bitrate = b.intValue }
             if let a = obj["audio"] as? Bool { next.audio = a }
             if let p = obj["privacy"] as? Bool { next.privacy = p }
+            if let vd = obj["virtual"] as? Bool { next.virtualDisplay = vd }
+            if let vw = obj["virtualWidth"] as? NSNumber { next.virtualWidth = vw.intValue }
+            if let vh = obj["virtualHeight"] as? NSNumber { next.virtualHeight = vh.intValue }
+            if let vs = obj["virtualScale"] as? NSNumber { next.virtualScale = vs.intValue }
             initialParams = next
             streamer.updateConfig(params: next)
         case "stop":

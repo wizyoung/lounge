@@ -413,6 +413,10 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	audioEnabled := audioOnly || q.Get("audio") == "1" || strings.EqualFold(q.Get("audio"), "true")
 	muteMac := q.Get("muteMac") != "0" && !strings.EqualFold(q.Get("muteMac"), "false")
 	privacyEnabled := !audioOnly && (q.Get("privacy") == "1" || strings.EqualFold(q.Get("privacy"), "true"))
+	virtualEnabled := !audioOnly && (q.Get("virtual") == "1" || strings.EqualFold(q.Get("virtual"), "true"))
+	virtualW := parseIntClamp(q.Get("vw"), 540, 320, 2560)
+	virtualH := parseIntClamp(q.Get("vh"), 1080, 320, 2560)
+	virtualScale := parseIntClamp(q.Get("vs"), 2, 1, 2)
 
 	if !audioOnly && isMacScreenLocked() {
 		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
@@ -467,6 +471,14 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	}
 	if privacyEnabled {
 		args = append(args, "--privacy")
+	}
+	if virtualEnabled {
+		args = append(args,
+			"--virtual-display",
+			"--virtual-width", strconv.Itoa(virtualW),
+			"--virtual-height", strconv.Itoa(virtualH),
+			"--virtual-scale", strconv.Itoa(virtualScale),
+		)
 	}
 
 	// Acquire Mac/HDMI-TV mute BEFORE starting LivingRoomStream so SCStream binds directly
@@ -911,8 +923,12 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				Enabled   bool    `json:"enabled"`
 				MuteMac   *bool   `json:"muteMac"`
 				Audio     *bool   `json:"audio"`
-				Privacy   *bool   `json:"privacy"`
-				Pts       uint64  `json:"pts"`
+				Privacy       *bool   `json:"privacy"`
+				Virtual       *bool   `json:"virtual"`
+				VirtualWidth  int     `json:"virtualWidth"`
+				VirtualHeight int     `json:"virtualHeight"`
+				VirtualScale  int     `json:"virtualScale"`
+				Pts           uint64  `json:"pts"`
 				At        int64   `json:"at"`
 				X         float64 `json:"x"`
 				Y         float64 `json:"y"`
@@ -985,6 +1001,18 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				}
 				if req.Privacy != nil {
 					m["privacy"] = *req.Privacy
+				}
+				if req.Virtual != nil {
+					m["virtual"] = *req.Virtual
+				}
+				if req.VirtualWidth > 0 {
+					m["virtualWidth"] = clampInt(req.VirtualWidth, 320, 2560)
+				}
+				if req.VirtualHeight > 0 {
+					m["virtualHeight"] = clampInt(req.VirtualHeight, 320, 2560)
+				}
+				if req.VirtualScale > 0 {
+					m["virtualScale"] = clampInt(req.VirtualScale, 1, 2)
 				}
 				flowMu.Lock()
 				inFlight = inFlight[:0]

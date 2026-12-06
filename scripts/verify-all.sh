@@ -56,6 +56,20 @@ else
   fail "iOS Info.plist 缺少 ATS 或 Bonjour 声明 (H4)"
 fi
 
+# Official 15 preset site HD PNG logos check
+MISSING_LOGOS=0
+for logo in bilibili youtube iqiyi tencent douyin 7movies ddys netflix disney youku mango douyu huya twitch cctv; do
+  if [ ! -s "public/logos/${logo}.png" ]; then
+    echo "  missing public/logos/${logo}.png" >&2
+    MISSING_LOGOS=1
+  fi
+done
+if [ "${MISSING_LOGOS}" -eq 0 ]; then
+  pass "全部 15 个平台官方高清 Logo 资源完整"
+else
+  fail "缺少官方平台 Logo 资源"
+fi
+
 echo ""
 echo "[2/5] Go 单元测试与竞态检测 (-race)"
 if go test -count=1 -race ./...; then
@@ -156,6 +170,26 @@ assert smooth_mode in ("auto", "off", "on"), f"invalid pointerStats.smoothMode: 
 p2p_udp = int(d0["p2pBridge"]["udpPort"])
 assert p2p_udp > 0, f"invalid p2p udpPort: {p2p_udp}"
 print(f"  ✅ /api/debug 全部健康 (pointerReady=true, screenRecording=true, p2pUDP={p2p_udp}, smoothMode={smooth_mode})")
+
+# Check /api/apps & /api/clipboard live endpoints
+req_apps = urllib.request.Request(
+    "http://127.0.0.1:47831/api/apps",
+    headers={"Authorization": f"Bearer {token}"},
+)
+with urllib.request.urlopen(req_apps, timeout=3) as resp_a:
+    assert resp_a.status == 200
+    apps_data = json.loads(resp_a.read().decode("utf-8"))
+    assert isinstance(apps_data.get("apps"), list), "invalid /api/apps payload"
+
+req_clip = urllib.request.Request(
+    "http://127.0.0.1:47831/api/clipboard",
+    headers={"Authorization": f"Bearer {token}"},
+)
+with urllib.request.urlopen(req_clip, timeout=3) as resp_c:
+    assert resp_c.status == 200
+    clip_data = json.loads(resp_c.read().decode("utf-8"))
+    assert "text" in clip_data, "invalid /api/clipboard payload"
+print(f"  ✅ /api/apps ({len(apps_data['apps'])} 个运行应用) 与 /api/clipboard 实测通过")
 
 # Check /api/state pointerSmooth sync + live multi-display window lock (H9)
 req_state = urllib.request.Request(

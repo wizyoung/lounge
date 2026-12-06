@@ -532,6 +532,16 @@ func TestPointerSmoothAndDisplayLockPersistence(t *testing.T) {
 	if inset.Y+inset.Height >= 0 {
 		t.Fatalf("inset %+v overlaps primary display Y>=0!", inset)
 	}
+
+	// Verify pickDisplay NEVER selects transient "Lounge Virtual Display" when auto-picking external TV
+	withVirtualOnly := []mygo.Display{
+		{ID: 1, Label: "Color LCD", Primary: true, Internal: true, Bounds: mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}},
+		{ID: 5, Label: "Lounge Virtual Display", Primary: false, Internal: false, Bounds: mygo.Rectangle{X: -540, Y: 0, Width: 540, Height: 1080}},
+	}
+	pickedAuto := d.pickDisplay(withVirtualOnly, 0, "")
+	if pickedAuto.ID != 1 {
+		t.Fatalf("expected auto pickDisplay to ignore Lounge Virtual Display and pick built-in id=1, got id=%d (%s)", pickedAuto.ID, pickedAuto.Label)
+	}
 }
 
 func TestRunningAppsAndClipboardAPI(t *testing.T) {
