@@ -538,6 +538,7 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 		closeOnce.Do(func() {
 			close(done)
 			setHoldsMute(false)
+			setActiveVirtualDisplayForFollow(0)
 			clearLockedPointerDisplay()
 			stdinMu.Lock()
 			_, _ = stdin.Write([]byte("{\"cmd\":\"stop\"}\n"))
@@ -822,6 +823,20 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 
 			msgType := payload[0]
 			if msgType == 0x01 || msgType == 0x02 || msgType == 0x04 {
+				if msgType == 0x01 && len(payload) > 2 {
+					var readyMeta struct {
+						Type                 string `json:"type"`
+						VirtualDisplayActive bool   `json:"virtualDisplayActive"`
+						VirtualDisplayID     uint32 `json:"virtualDisplayId"`
+					}
+					if json.Unmarshal(payload[1:], &readyMeta) == nil && readyMeta.Type == "ready" {
+						if readyMeta.VirtualDisplayActive && readyMeta.VirtualDisplayID > 0 {
+							setActiveVirtualDisplayForFollow(readyMeta.VirtualDisplayID)
+						} else {
+							setActiveVirtualDisplayForFollow(0)
+						}
+					}
+				}
 				select {
 				case ctrlCh <- payload:
 				case <-done:
@@ -994,6 +1009,7 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				if req.Virtual != nil {
 					m["virtual"] = *req.Virtual
 					if !*req.Virtual {
+						setActiveVirtualDisplayForFollow(0)
 						go func() {
 							time.Sleep(420 * time.Millisecond)
 							restoreMovedVirtualWindows()

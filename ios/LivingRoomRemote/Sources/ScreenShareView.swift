@@ -166,6 +166,8 @@ struct ScreenShareView: View {
     @State private var controlMode: ScreenControlMode = .directTouch
     @State private var zoomScale: CGFloat = 1.0
     @State private var virtualResizeTask: Task<Void, Never>? = nil
+    @State private var measuredPortraitStage: CGSize = .zero
+    @State private var measuredLandscapeStage: CGSize = .zero
     @State private var resetZoomTick: Int = 0
     @State private var hudVisible: Bool = true
     @State private var showRunningAppsTray: Bool = false
@@ -273,10 +275,13 @@ struct ScreenShareView: View {
                 zoomScale = 1.0
             }
         }
-        .onChange(of: stream.virtualDisplayActive) { _, _ in
+        .onChange(of: stream.virtualDisplayActive) { _, active in
             if zoomScale > 1.01 {
                 resetZoomTick += 1
                 zoomScale = 1.0
+            }
+            if active {
+                Task { await client.fetchRunningApps() }
             }
         }
         .onChange(of: stream.status) { _, newStatus in
@@ -420,6 +425,17 @@ struct ScreenShareView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            recordMeasuredStageSize(geo.size)
+                        }
+                        .onChange(of: geo.size) { _, newSize in
+                            recordMeasuredStageSize(newSize)
+                        }
+                }
+            )
 
             overlayForStatus
 
@@ -916,6 +932,9 @@ struct ScreenShareView: View {
                             let targetVirtual = stream.virtualDisplayActive && stream.virtualDisplayID > 0
                                 ? stream.virtualDisplayID
                                 : nil
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showRunningAppsTray = false
+                            }
                             Task { await client.activateRunningApp(app, moveToDisplayID: targetVirtual) }
                         } label: {
                             HStack(spacing: 6) {
@@ -1071,19 +1090,86 @@ struct ScreenShareView: View {
         .accessibilityLabel("切换显示器")
     }
 
+    private func computeVirtualLogicalSize(forStage stage: CGSize) -> CGSize {
+        let wIn = max(120, stage.width)
+        let hIn = max(120, stage.height)
+        // Use 720pt minimum short edge so Chrome/Sublime/Finder toolbars fit cleanly while preserving
+        // the EXACT live videoStageView aspect ratio (0px black bars in both Portrait AND Landscape!).
+        let minShort: CGFloat = 720
+        let maxLong: CGFloat = 1920
+        var w = wIn
+        var h = hIn
+        let shortEdge = min(w, h)
+        if shortEdge < minShort {
+            let factor = minShort / shortEdge
+            w *= factor
+            h *= factor
+        }
+        let longEdge = max(w, h)
+        if longEdge > maxLong {
+            let factor = maxLong / longEdge
+            w *= factor
+            h *= factor
+        }
+        let evenW = max(320, Int(w.rounded()) / 2 * 2)
+        let evenH = max(320, Int(h.rounded()) / 2 * 2)
+        return CGSize(width: CGFloat(evenW), height: CGFloat(evenH))
+    }
+
+    private func recordMeasuredStageSize(_ size: CGSize) {
+        guard size.width >= 180, size.height >= 180 else { return }
+        // Ignore temporary height reductions while keyboard or running-apps strip is open
+        guard !inlineKeyboardActive, !showRunningAppsTray, hudVisible else { return }
+        let stageIsLand = size.width > size.height
+        if stageIsLand {
+            guard abs(size.width - measuredLandscapeStage.width) >= 6 || abs(size.height - measuredLandscapeStage.height) >= 6 else { return }
+            measuredLandscapeStage = size
+        } else {
+            guard abs(size.width - measuredPortraitStage.width) >= 6 || abs(size.height - measuredPortraitStage.height) >= 6 else { return }
+            measuredPortraitStage = size
+        }
+        guard stream.virtualDisplayRequested, stageIsLand == isLandscape else { return }
+        let desired = computeVirtualLogicalSize(forStage: size)
+        virtualResizeTask?.cancel()
+        virtualResizeTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            stream.updateVirtualDisplaySize(desired)
+        }
+    }
+
     private func preferredVirtualLogicalSize(landscape: Bool? = nil) -> CGSize {
         let isLand = landscape ?? isLandscape
+        let measured = isLand ? measuredLandscapeStage : measuredPortraitStage
+        if measured.width >= 180, measured.height >= 180 {
+            return computeVirtualLogicalSize(forStage: measured)
+        }
+        // First-frame estimate using real window safeAreaInsets + exact bezel bar dimensions
         let bounds = UIScreen.main.bounds.size
-        let base = isLand
-            ? CGSize(width: max(bounds.width, bounds.height) - 96, height: min(bounds.width, bounds.height))
-            : CGSize(width: min(bounds.width, bounds.height), height: max(bounds.width, bounds.height) - 130)
-        // Use 720pt minimum short edge so Chrome toolbars, extensions, and desktop websites never clip horizontally!
-        let minShort: CGFloat = 720
-        let shortEdge = max(1, min(base.width, base.height))
-        let factor = max(1.0, minShort / shortEdge)
-        let w = max(720, min(1600, (base.width * factor).rounded()))
-        let h = max(720, min(1600, (base.height * factor).rounded()))
-        return CGSize(width: w, height: h)
+        let insets: UIEdgeInsets = {
+            let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+            return scene?.windows.first(where: { $0.isKeyWindow })?.safeAreaInsets
+                ?? scene?.windows.first?.safeAreaInsets
+                ?? .zero
+        }()
+        let longSide = max(bounds.width, bounds.height)
+        let shortSide = min(bounds.width, bounds.height)
+        let estimatedStage: CGSize
+        if isLand {
+            let horizSafe = max(insets.left + insets.right, max(insets.top, insets.bottom) * 2)
+            let bottomSafe = min(21, max(insets.bottom, 21))
+            estimatedStage = CGSize(
+                width: max(300, longSide - horizSafe - 96),
+                height: max(220, shortSide - bottomSafe)
+            )
+        } else {
+            let vertSafe = insets.top + insets.bottom
+            estimatedStage = CGSize(
+                width: max(260, shortSide),
+                height: max(300, longSide - vertSafe - 94)
+            )
+        }
+        return computeVirtualLogicalSize(forStage: estimatedStage)
     }
 
     private func clipboardActionMenu(compact: Bool) -> some View {
@@ -1238,7 +1324,7 @@ struct ScreenShareView: View {
         appPollTask = Task {
             await client.fetchRunningApps()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(6))
+                try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { break }
                 await client.fetchRunningApps()
             }
@@ -1930,7 +2016,6 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         private var lastReportedZoomScale: CGFloat = 1.0
 
         private var lastDirectDragSendTime: TimeInterval = 0
-        private var directDragOrigin: CGPoint = .zero
         private var directDragging: Bool = false
         private var directDragStartedOnMac: Bool = false
 
@@ -2104,45 +2189,34 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             }
         }
 
-        @objc func handleOneFingerPan(_ g: UIPanGestureRecognizer) {
+        func handleRawDirectDragStart(videoOrigin: CGPoint) {
             guard parent.controlMode == .directTouch else { return }
-            let now = CACurrentMediaTime()
+            guard let startMac = macPoint(fromVideoPoint: videoOrigin) else { return }
+            directDragging = true
+            directDragStartedOnMac = true
+            lastDirectDragSendTime = CACurrentMediaTime()
+            Haptics.shared.tick()
+            parent.client.sendPointerAbs(x: startMac.x, y: startMac.y, action: "drag-start")
+        }
 
-            switch g.state {
-            case .began:
-                guard g.numberOfTouches == 1, let container else { return }
-                directDragOrigin = g.location(in: container)
-                directDragging = true
-                directDragStartedOnMac = false
-                lastDirectDragSendTime = now
-            case .changed:
-                guard directDragging, g.numberOfTouches == 1, let container else { return }
-                if !directDragStartedOnMac {
-                    let cur = g.location(in: container)
-                    // Require >8pt deliberate single-finger drag before mouse-down so 2-finger landing never drags Mac!
-                    guard hypot(cur.x - directDragOrigin.x, cur.y - directDragOrigin.y) >= 8.0 else { return }
-                    guard let startMapped = macPoint(fromVideoPoint: container.convert(directDragOrigin, to: container.videoView)) else { return }
-                    directDragStartedOnMac = true
-                    lastDirectDragSendTime = now
-                    Haptics.shared.tick()
-                    parent.client.sendPointerAbs(x: startMapped.x, y: startMapped.y, action: "drag-start")
-                }
-                guard now - lastDirectDragSendTime >= 0.008, let mapped = macPoint(from: g) else { return }
-                lastDirectDragSendTime = now
-                parent.client.sendPointerAbs(x: mapped.mac.x, y: mapped.mac.y, action: "move")
-            case .ended, .cancelled, .failed:
-                guard directDragging else { return }
-                let hadStarted = directDragStartedOnMac
-                directDragging = false
-                directDragStartedOnMac = false
-                guard hadStarted else { return }
-                if let mapped = macPoint(from: g) {
-                    parent.client.sendPointerAbs(x: mapped.mac.x, y: mapped.mac.y, action: "drag-end")
-                } else {
-                    parent.client.sendPointerDragEnd()
-                }
-            default:
-                break
+        func handleRawDirectDragMove(videoPoint: CGPoint) {
+            guard directDragging, directDragStartedOnMac, parent.controlMode == .directTouch else { return }
+            let now = CACurrentMediaTime()
+            guard now - lastDirectDragSendTime >= 0.008, let mac = macPoint(fromVideoPoint: videoPoint) else { return }
+            lastDirectDragSendTime = now
+            parent.client.sendPointerAbs(x: mac.x, y: mac.y, action: "move")
+        }
+
+        func handleRawDirectDragEnd(videoPoint: CGPoint?) {
+            guard directDragging else { return }
+            let hadStarted = directDragStartedOnMac
+            directDragging = false
+            directDragStartedOnMac = false
+            guard hadStarted else { return }
+            if let pt = videoPoint, let mac = macPoint(fromVideoPoint: pt) {
+                parent.client.sendPointerAbs(x: mac.x, y: mac.y, action: "drag-end")
+            } else {
+                parent.client.sendPointerDragEnd()
             }
         }
 
@@ -2292,7 +2366,7 @@ struct ScreenVideoCanvas: UIViewRepresentable {
             // recognizers during initial touchdown so two fingers landing slightly apart NEVER get blocked!
             if gestureRecognizer is ScreenTwoFingerGestureRecognizer || otherGestureRecognizer is ScreenTwoFingerGestureRecognizer {
                 let other = (gestureRecognizer is ScreenTwoFingerGestureRecognizer) ? otherGestureRecognizer : gestureRecognizer
-                if other is RawScreenTrackpadGestureRecognizer || other is UIPanGestureRecognizer {
+                if other is RawScreenTrackpadGestureRecognizer || other is RawDirectDragGestureRecognizer || other is UIPanGestureRecognizer {
                     return true
                 }
             }
@@ -2312,7 +2386,7 @@ final class ScreenZoomContainerView: UIView {
     private var singleTapGR: UITapGestureRecognizer?
     private var twoFingerTapGR: UITapGestureRecognizer?
     private var longPressGR: UILongPressGestureRecognizer?
-    private var oneFingerPanGR: UIPanGestureRecognizer?
+    private var directDragGR: RawDirectDragGestureRecognizer?
     private var rawTrackpadGR: RawScreenTrackpadGestureRecognizer?
     private var twoFingerSmartGR: ScreenTwoFingerGestureRecognizer?
     private var threeFingerPanGR: UIPanGestureRecognizer?
@@ -2758,12 +2832,22 @@ final class ScreenZoomContainerView: UIView {
         videoView.addGestureRecognizer(lp)
         longPressGR = lp
 
-        let onePan = UIPanGestureRecognizer(target: target, action: #selector(ScreenVideoCanvas.Coordinator.handleOneFingerPan(_:)))
-        onePan.minimumNumberOfTouches = 1
-        onePan.maximumNumberOfTouches = 1
-        onePan.delegate = target
-        addGestureRecognizer(onePan)
-        oneFingerPanGR = onePan
+        // Exact-touchdown 1-finger drag recognizer (0pt touchdown offset so window borders, titlebars,
+        // and scrollbars grab at the EXACT pixel the finger touched, not 10pt away!).
+        let directDrag = RawDirectDragGestureRecognizer()
+        directDrag.cancelsTouchesInView = false
+        directDrag.delegate = target
+        directDrag.onDragStart = { [weak target] originInVideo in
+            target?.handleRawDirectDragStart(videoOrigin: originInVideo)
+        }
+        directDrag.onDragMove = { [weak target] ptInVideo in
+            target?.handleRawDirectDragMove(videoPoint: ptInVideo)
+        }
+        directDrag.onDragEnd = { [weak target] ptInVideo in
+            target?.handleRawDirectDragEnd(videoPoint: ptInVideo)
+        }
+        videoView.addGestureRecognizer(directDrag)
+        directDragGR = directDrag
 
         let rawTrackpad = RawScreenTrackpadGestureRecognizer()
         rawTrackpad.cancelsTouchesInView = false
@@ -2777,6 +2861,13 @@ final class ScreenZoomContainerView: UIView {
         rawTrackpad.onTap = { [weak target] in
             Haptics.shared.click()
             target?.parent.client.sendPointerClick("left")
+        }
+        rawTrackpad.onDragStart = { [weak target] in
+            Haptics.shared.tick()
+            target?.parent.client.sendPointerDragStart()
+        }
+        rawTrackpad.onDragEnd = { [weak target] in
+            target?.parent.client.sendPointerDragEnd()
         }
         addGestureRecognizer(rawTrackpad)
         rawTrackpadGR = rawTrackpad
@@ -2817,14 +2908,14 @@ final class ScreenZoomContainerView: UIView {
 
         tap.require(toFail: lp)
         tap.require(toFail: twoTap)
-        tap.require(toFail: onePan)
+        tap.require(toFail: directDrag)
         #endif
     }
 
     func cancelOneFingerPanForTwoFinger() {
-        if let onePan = oneFingerPanGR, onePan.state == .began || onePan.state == .changed {
-            onePan.isEnabled = false
-            onePan.isEnabled = true
+        if let drag = directDragGR, drag.state == .began || drag.state == .changed {
+            drag.isEnabled = false
+            drag.isEnabled = true
         }
         let svPan = scrollView.panGestureRecognizer
         if svPan.state == .began || svPan.state == .changed {
@@ -2850,7 +2941,7 @@ final class ScreenZoomContainerView: UIView {
         switch controlMode {
         case .directTouch:
             singleTapGR?.isEnabled = true
-            oneFingerPanGR?.isEnabled = !zoomed
+            directDragGR?.isEnabled = !zoomed
             rawTrackpadGR?.isEnabled = false
             twoFingerSmartGR?.isEnabled = true
             scrollView.panGestureRecognizer.isEnabled = zoomed
@@ -2858,7 +2949,7 @@ final class ScreenZoomContainerView: UIView {
             scrollView.panGestureRecognizer.maximumNumberOfTouches = 1
         case .trackpad:
             singleTapGR?.isEnabled = false
-            oneFingerPanGR?.isEnabled = false
+            directDragGR?.isEnabled = false
             rawTrackpadGR?.isEnabled = true
             twoFingerSmartGR?.isEnabled = true
             // Keep 2-finger scroll 100% dedicated to Mac scrolling even when zoomed in!
@@ -2980,20 +3071,117 @@ final class ScreenZoomContainerView: UIView {
     }
 }
 
+/// Exact-touchdown 1-finger direct drag recognizer for ScreenShareView `.directTouch` mode.
+/// Captures the exact pixel in `videoView` on `touchesBegan` (0pt offset — unlike UIPanGestureRecognizer's ~10pt delay!),
+/// so dragging macOS window titlebars, resize borders, scrollbars, and text starts at the EXACT finger touchdown point,
+/// while immediately yielding whenever a 2nd finger lands for 2-finger scroll or pinch-zoom.
+final class RawDirectDragGestureRecognizer: UIGestureRecognizer {
+    var onDragStart: ((CGPoint) -> Void)?
+    var onDragMove: ((CGPoint) -> Void)?
+    var onDragEnd: ((CGPoint?) -> Void)?
+
+    private var activeTouch: UITouch?
+    private var touchOrigin: CGPoint = .zero
+    private var didStartDrag: Bool = false
+    private let dragThresholdPt: CGFloat = 7.5
+
+    override func reset() {
+        super.reset()
+        activeTouch = nil
+        didStartDrag = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        let total = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        if total > 1 || activeTouch != nil {
+            if didStartDrag {
+                didStartDrag = false
+                onDragEnd?(nil)
+            }
+            activeTouch = nil
+            state = (state == .began || state == .changed) ? .cancelled : .failed
+            return
+        }
+        guard let t = touches.first, let v = view else { return }
+        activeTouch = t
+        touchOrigin = t.preciseLocation(in: v)
+        didStartDrag = false
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        let total = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        if total > 1 {
+            if didStartDrag {
+                didStartDrag = false
+                onDragEnd?(nil)
+            }
+            activeTouch = nil
+            state = (state == .began || state == .changed) ? .cancelled : .failed
+            return
+        }
+        guard let tracked = activeTouch, touches.contains(tracked), let v = view else { return }
+        let pt = tracked.preciseLocation(in: v)
+        if !didStartDrag {
+            guard hypot(pt.x - touchOrigin.x, pt.y - touchOrigin.y) >= dragThresholdPt else { return }
+            didStartDrag = true
+            state = .began
+            onDragStart?(touchOrigin)
+            onDragMove?(pt)
+            return
+        }
+        onDragMove?(pt)
+        state = .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard let tracked = activeTouch, touches.contains(tracked) else { return }
+        let endPt = view.map { tracked.preciseLocation(in: $0) }
+        activeTouch = nil
+        if didStartDrag {
+            didStartDrag = false
+            onDragEnd?(endPt)
+            state = .ended
+        } else {
+            state = .failed
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        activeTouch = nil
+        if didStartDrag {
+            didStartDrag = false
+            onDragEnd?(nil)
+            state = .cancelled
+        } else {
+            state = .failed
+        }
+    }
+}
+
 /// Zero-deadzone 120Hz raw-touch trackpad gesture for ScreenShareView `.trackpad` mode.
 /// Matches `TrackpadUIView`'s exact 2.2pt touch-down anchor, hardware `UITouch.timestamp` dt,
-/// Apple-style velocity curve, zero peel-off lift jitter, and instant 0ms tap click.
+/// Apple-style velocity curve, zero peel-off lift jitter, instant 0ms tap click,
+/// AND Apple-style double-tap-and-hold drag (for pixel-accurate window border resizing & dragging!).
 final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
     var sensitivityProvider: (() -> Double)?
     var onMove: ((Double, Double) -> Void)?
     var onTap: (() -> Void)?
+    var onDragStart: (() -> Void)?
+    var onDragEnd: (() -> Void)?
 
     private var activeTouch: UITouch?
     private var touchOrigin: CGPoint = .zero
     private var lastPoint: CGPoint = .zero
     private var lastTimestamp: TimeInterval = 0
     private var startWallTime: TimeInterval = 0
+    private var lastTapEndTime: TimeInterval = 0
     private var moveUnlocked: Bool = false
+    private var isDragging: Bool = false
+    private var dragArmedFromTap: Bool = false
     private var smoothSpeed: Double = 0
     private let anchorThresholdPt: CGFloat = 2.2
 
@@ -3001,6 +3189,8 @@ final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
         super.reset()
         activeTouch = nil
         moveUnlocked = false
+        isDragging = false
+        dragArmedFromTap = false
         smoothSpeed = 0
     }
 
@@ -3008,19 +3198,27 @@ final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
         super.touchesBegan(touches, with: event)
         let total = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
         if total > 1 || activeTouch != nil {
+            if isDragging {
+                isDragging = false
+                onDragEnd?()
+            }
             activeTouch = nil
             moveUnlocked = false
+            dragArmedFromTap = false
             state = (state == .began || state == .changed) ? .cancelled : .failed
             return
         }
         guard let t = touches.first, let v = view else { return }
         let pt = t.preciseLocation(in: v)
+        let now = CACurrentMediaTime()
         activeTouch = t
         touchOrigin = pt
         lastPoint = pt
         lastTimestamp = t.timestamp
-        startWallTime = CACurrentMediaTime()
+        startWallTime = now
         moveUnlocked = false
+        isDragging = false
+        dragArmedFromTap = (now - lastTapEndTime) < 0.28
         smoothSpeed = 0
     }
 
@@ -3046,6 +3244,11 @@ final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
                 lastTimestamp = ts
                 smoothSpeed = 0
                 state = .began
+                if dragArmedFromTap {
+                    dragArmedFromTap = false
+                    isDragging = true
+                    onDragStart?()
+                }
                 continue
             }
 
@@ -3076,11 +3279,21 @@ final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesEnded(touches, with: event)
         guard let tracked = activeTouch, touches.contains(tracked) else { return }
-        let elapsed = CACurrentMediaTime() - startWallTime
+        let now = CACurrentMediaTime()
+        let elapsed = now - startWallTime
         let wasUnlocked = moveUnlocked
+        let wasDragging = isDragging
         activeTouch = nil
         moveUnlocked = false
-        if !wasUnlocked && elapsed < 0.30 {
+        isDragging = false
+        dragArmedFromTap = false
+        if wasDragging {
+            onDragEnd?()
+            state = .ended
+            return
+        }
+        if !wasUnlocked && elapsed < 0.28 {
+            lastTapEndTime = now
             onTap?()
             state = .failed
         } else {
@@ -3090,8 +3303,14 @@ final class RawScreenTrackpadGestureRecognizer: UIGestureRecognizer {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesCancelled(touches, with: event)
+        let wasDragging = isDragging
         activeTouch = nil
         moveUnlocked = false
+        isDragging = false
+        dragArmedFromTap = false
+        if wasDragging {
+            onDragEnd?()
+        }
         state = (state == .began || state == .changed) ? .cancelled : .failed
     }
 }

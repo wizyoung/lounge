@@ -24,6 +24,10 @@ func moveAppMainWindowToDisplay(int32, string, uint32) error {
 
 func restoreMovedVirtualWindows() {}
 
+func setActiveVirtualDisplayForFollow(_ uint32) {}
+
+func noteRemoteInteraction() {}
+
 func readSystemClipboardText() string { return "" }
 
 func writeSystemClipboardText(string) error {

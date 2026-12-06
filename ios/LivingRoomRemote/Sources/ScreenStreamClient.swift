@@ -472,7 +472,7 @@ final class ScreenStreamClient: ObservableObject {
         let oldH = Int(virtualLogicalSize.height.rounded())
         let newW = Int(viewportSize.width.rounded())
         let newH = Int(viewportSize.height.rounded())
-        guard abs(oldW - newW) >= 24 || abs(oldH - newH) >= 24 else { return }
+        guard abs(oldW - newW) >= 12 || abs(oldH - newH) >= 12 else { return }
         virtualLogicalSize = viewportSize
         if case .streaming = status {
             if let layer = displayLayer {

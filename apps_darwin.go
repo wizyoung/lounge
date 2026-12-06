@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -218,7 +219,7 @@ func listRunningMacApps() []MacRunningApp {
 	selIcon := appBridge.selReg("icon")
 
 	var out []MacRunningApp
-	for i := int64(0); i < count && i < 64; i++ {
+	for i := int64(0); i < count && len(out) < 64; i++ {
 		appObj := appBridge.msg1(arr, selObjAt, uintptr(i))
 		if appObj == 0 {
 			continue
@@ -231,6 +232,10 @@ func listRunningMacApps() []MacRunningApp {
 		bundleID := nsStrToGo(appBridge.msg0(appObj, selBundle))
 		name := nsStrToGo(appBridge.msg0(appObj, selName))
 		if pid <= 0 || name == "" {
+			continue
+		}
+		// Exclude Lounge's own TV launcher window from the phone app switcher
+		if strings.EqualFold(bundleID, "local.tvcontroller.livingroom") {
 			continue
 		}
 		active := appBridge.msgBool(appObj, selActive) != 0
@@ -613,8 +618,8 @@ func moveAXWindowToFitDisplay(axWin uintptr, targetArea mygo.Rectangle) bool {
 
 	var x, y, w, h int
 	if targetArea.Width <= 960 || targetArea.Height > targetArea.Width {
-		// Portrait / compact virtual display: fill edge-to-edge cleanly!
-		margin := 4
+		// Portrait / compact virtual display: sleek 8pt margin so left/right/bottom resize edges stay comfortably touchable!
+		margin := 8
 		w = max(320, targetArea.Width-margin*2)
 		h = max(320, targetArea.Height-margin*2)
 		x = targetArea.X + margin
@@ -718,6 +723,144 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+var lastRemoteInputNano atomic.Int64
+
+func noteRemoteInteraction() {
+	lastRemoteInputNano.Store(time.Now().UnixNano())
+}
+
+func timeSinceRemoteInteraction() time.Duration {
+	ns := lastRemoteInputNano.Load()
+	if ns == 0 {
+		return 24 * time.Hour
+	}
+	return time.Since(time.Unix(0, ns))
+}
+
+func getFrontmostRegularApp() (int32, string) {
+	if !loadAppBridge() {
+		return 0, ""
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := appBridge.poolPush()
+	defer appBridge.poolPop(pool)
+
+	wsCls := appBridge.getClass("NSWorkspace")
+	if wsCls == 0 {
+		return 0, ""
+	}
+	ws := appBridge.msg0(wsCls, appBridge.selReg("sharedWorkspace"))
+	if ws == 0 {
+		return 0, ""
+	}
+	front := appBridge.msg0(ws, appBridge.selReg("frontmostApplication"))
+	if front == 0 {
+		return 0, ""
+	}
+	if appBridge.msgInt(front, appBridge.selReg("activationPolicy")) != 0 {
+		return 0, ""
+	}
+	pid := int32(appBridge.msgInt(front, appBridge.selReg("processIdentifier")))
+	bundleID := nsStrToGo(appBridge.msg0(front, appBridge.selReg("bundleIdentifier")))
+	return pid, bundleID
+}
+
+var virtualFollow struct {
+	mu        sync.Mutex
+	displayID uint32
+	stopCh    chan struct{}
+}
+
+// setActiveVirtualDisplayForFollow watches frontmost regular app switches while a Phone Virtual Display is active.
+// If the user opens a file from Finder (e.g. launching Sublime Text / Preview / Notes) or launches an app via
+// Spotlight while actively interacting with the Virtual Display, the newly activated app's window is automatically
+// brought onto the Virtual Display (and restored when Virtual Display closes)!
+func setActiveVirtualDisplayForFollow(displayID uint32) {
+	virtualFollow.mu.Lock()
+	if virtualFollow.displayID == displayID {
+		virtualFollow.mu.Unlock()
+		return
+	}
+	if virtualFollow.stopCh != nil {
+		close(virtualFollow.stopCh)
+		virtualFollow.stopCh = nil
+	}
+	virtualFollow.displayID = displayID
+	if displayID == 0 {
+		virtualFollow.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	virtualFollow.stopCh = stopCh
+	virtualFollow.mu.Unlock()
+
+	go func(targetID uint32, stop <-chan struct{}) {
+		lastPID, _ := getFrontmostRegularApp()
+		ticker := time.NewTicker(320 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				pid, bundleID := getFrontmostRegularApp()
+				if pid <= 0 || pid == lastPID {
+					continue
+				}
+				lastPID = pid
+				if strings.EqualFold(bundleID, "local.tvcontroller.livingroom") {
+					continue
+				}
+				// Only auto-pull apps while the user is actively interacting from their phone
+				if timeSinceRemoteInteraction() > 15*time.Second {
+					continue
+				}
+				if !loadAXBridge() || !pointerPermissionFast() || loadPointer() != nil || quartz.displayBounds == nil {
+					continue
+				}
+				// Wait briefly so newly launched/document apps (e.g. Sublime Text / Preview) finish creating their window
+				select {
+				case <-stop:
+					return
+				case <-time.After(190 * time.Millisecond):
+				}
+				// Re-verify still targeting the same active virtual display and app
+				virtualFollow.mu.Lock()
+				stillActive := (virtualFollow.displayID == targetID)
+				virtualFollow.mu.Unlock()
+				if !stillActive {
+					return
+				}
+				db := quartz.displayBounds(targetID)
+				if db.Size.W < 100 || db.Size.H < 100 {
+					continue
+				}
+				// Check whether the app's best standard window is already on the Virtual Display
+				alreadyOnVirtual := false
+				axApp := axBridge.axCreateApp(pid)
+				if axApp != 0 {
+					withBestStandardAXWindow(axApp, func(win uintptr) {
+						if frame, ok := readAXWindowFrame(win); ok {
+							cx := float64(frame.X) + float64(frame.Width)*0.5
+							cy := float64(frame.Y) + float64(frame.Height)*0.5
+							if cx >= db.Origin.X && cx <= db.Origin.X+db.Size.W &&
+								cy >= db.Origin.Y && cy <= db.Origin.Y+db.Size.H {
+								alreadyOnVirtual = true
+							}
+						}
+					})
+					axBridge.cfRelease(axApp)
+				}
+				if !alreadyOnVirtual {
+					_ = moveAppMainWindowToDisplay(pid, bundleID, targetID)
+				}
+			}
+		}
+	}(displayID, stopCh)
 }
 
 // readSystemClipboardText reads plain UTF-8 text from macOS NSPasteboard.generalPasteboard

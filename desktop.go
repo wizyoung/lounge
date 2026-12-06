@@ -862,15 +862,18 @@ func (d *desktop) executeFast(cmd Command, state State) error {
 		return handlePinchZoom(cmd.DX, cmd.DY)
 
 	case "key":
+		noteRemoteInteraction()
 		return postKeyCombo(cmd.Value)
 
 	case "type-text":
+		noteRemoteInteraction()
 		if len(cmd.Value) > 16000 {
 			return errors.New("输入内容过长")
 		}
 		return typeSystemText(cmd.Value, cmd.Submit)
 
 	case "type-keys":
+		noteRemoteInteraction()
 		if len(cmd.Value) > 4000 {
 			return errors.New("输入内容过长")
 		}

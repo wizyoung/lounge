@@ -109,7 +109,7 @@ private final class VirtualDisplayController {
         let wIn = Double(max(320, min(2560, rawW)))
         let hIn = Double(max(320, min(2560, rawH)))
         let minShort = 720.0
-        let maxLong = 1600.0
+        let maxLong = 1920.0
         var w = wIn
         var h = hIn
         let shortEdge = min(w, h)
@@ -124,8 +124,8 @@ private final class VirtualDisplayController {
             w *= factor
             h *= factor
         }
-        let finalW = UInt32(max(720, (Int(w.rounded()) / 2) * 2))
-        let finalH = UInt32(max(720, (Int(h.rounded()) / 2) * 2))
+        let finalW = UInt32(max(320, (Int(w.rounded()) / 2) * 2))
+        let finalH = UInt32(max(320, (Int(h.rounded()) / 2) * 2))
         return (finalW, finalH)
     }
 

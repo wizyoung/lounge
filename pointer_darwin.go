@@ -1004,6 +1004,9 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 	if !pointerPermissionFast() {
 		return errors.New("请在 Mac 系统设置 → 隐私与安全性 → 辅助功能中允许 Living Room")
 	}
+	if command.Kind != "pointer-lock-display" {
+		noteRemoteInteraction()
+	}
 	if bounds.Width <= 1 || bounds.Height <= 1 {
 		return errors.New("电视窗口尚未准备好")
 	}
@@ -1393,8 +1396,9 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 				warpCursorHard(pt, lockedID)
 			}
 			_ = emitMouseEvent(pt, 5, 0, 0, moveDX, moveDY)
-			if crossDisplay {
-				time.Sleep(12 * time.Millisecond)
+			// Let macOS WindowServer register border resize / titlebar hover hitboxes before mouse-down!
+			if crossDisplay || math.Hypot(float64(moveDX), float64(moveDY)) > 3.0 {
+				time.Sleep(14 * time.Millisecond)
 			}
 			return emitMouseEvent(pt, 1, 0, clickState, 0, 0)
 		case "drag-end":
