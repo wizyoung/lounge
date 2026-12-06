@@ -1,0 +1,9 @@
+// Default open-source signing settings for Lounge Remote (iOS & Mac Catalyst).
+// Copy LocalSigning.xcconfig.example -> LocalSigning.xcconfig (gitignored) to configure
+// your own Apple Development Team ID and Bundle Identifier without polluting Git history.
+
+DEVELOPMENT_TEAM =
+PRODUCT_BUNDLE_IDENTIFIER = com.lounge.remote
+PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*] = com.lounge.remote.mac
+
+#include? "LocalSigning.xcconfig"

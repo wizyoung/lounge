@@ -1,0 +1,657 @@
+package main
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// Pairing holds reachable local network URLs for the phone remote.
+type Pairing struct {
+	URLs []string `json:"urls"`
+}
+
+type wsClient struct {
+	conn *websocket.Conn
+	send chan []byte
+}
+
+type wsEnvelope struct {
+	Type        string       `json:"type"`
+	State       *State       `json:"state,omitempty"`
+	Interaction *Interaction `json:"interaction,omitempty"`
+	Error       string       `json:"error,omitempty"`
+	RequestID   string       `json:"requestId,omitempty"`
+}
+
+type wsInbound struct {
+	Type      string     `json:"type,omitempty"`
+	Command   *Command   `json:"command,omitempty"`
+	RequestID string     `json:"requestId,omitempty"`
+	Move      *[2]float64 `json:"m,omitempty"` // Ultra-compact pointer move [dx, dy]
+	Scroll    *[2]float64 `json:"s,omitempty"` // Ultra-compact scroll [dx, dy]
+}
+
+// RemoteServer serves the phone remote web UI, REST API, and real-time WebSocket hub.
+type RemoteServer struct {
+	controller *Controller
+	files      fs.FS
+	server     *http.Server
+	port       string
+
+	mu      sync.RWMutex
+	token   string
+	clients map[*wsClient]struct{}
+	unsub   func()
+}
+
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 8192,
+	CheckOrigin: func(r *http.Request) bool {
+		// Same-LAN phone browsers connect by IP or .local hostname; auth is enforced by bearer token.
+		return true
+	},
+}
+
+func startRemote(controller *Controller, files fs.FS) (*RemoteServer, error) {
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", remoteServerPort))
+	if err != nil {
+		return nil, err
+	}
+
+	rs := &RemoteServer{
+		controller: controller,
+		files:      files,
+		port:       strconv.Itoa(listener.Addr().(*net.TCPAddr).Port),
+		token:      controller.Token(),
+		clients:    make(map[*wsClient]struct{}),
+	}
+
+	rs.server = &http.Server{
+		Handler:           rs.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	rs.unsub = controller.Subscribe(func(state State) {
+		rs.broadcast(wsEnvelope{Type: "state", State: &state})
+	})
+
+	go rs.interactionLoop()
+	go rs.server.Serve(listener)
+	return rs, nil
+}
+
+func (rs *RemoteServer) Close() {
+	if rs.unsub != nil {
+		rs.unsub()
+	}
+	rs.disconnectAll()
+	if rs.server != nil {
+		_ = rs.server.Close()
+	}
+}
+
+func (rs *RemoteServer) UpdateToken(token string) {
+	rs.mu.Lock()
+	rs.token = token
+	rs.mu.Unlock()
+	rs.disconnectAll()
+}
+
+func (rs *RemoteServer) disconnectAll() {
+	rs.mu.Lock()
+	list := make([]*wsClient, 0, len(rs.clients))
+	for c := range rs.clients {
+		list = append(list, c)
+	}
+	rs.clients = make(map[*wsClient]struct{})
+	rs.mu.Unlock()
+
+	for _, c := range list {
+		close(c.send)
+		_ = c.conn.Close()
+	}
+	rs.controller.SetRemoteClients(0)
+}
+
+func (rs *RemoteServer) Pairing() Pairing {
+	rs.mu.RLock()
+	token := rs.token
+	rs.mu.RUnlock()
+	return Pairing{URLs: discoverPairingURLs(rs.port, token)}
+}
+
+func (rs *RemoteServer) validToken(provided string) bool {
+	rs.mu.RLock()
+	expected := rs.token
+	rs.mu.RUnlock()
+	return len(provided) > 0 && subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+func (rs *RemoteServer) broadcast(msg wsEnvelope) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	rs.mu.RLock()
+	for c := range rs.clients {
+		select {
+		case c.send <- data:
+		default:
+			// Drop stale frame if client is temporarily slow
+		}
+	}
+	rs.mu.RUnlock()
+}
+
+// interactionLoop gently probes focused text inputs and live macOS volume while at least
+// one phone is connected — completely off the 120Hz pointer fast path.
+func (rs *RemoteServer) interactionLoop() {
+	ticker := time.NewTicker(550 * time.Millisecond)
+	defer ticker.Stop()
+	var lastID string
+	var lastReady bool
+	var tick int
+	for range ticker.C {
+		rs.mu.RLock()
+		count := len(rs.clients)
+		rs.mu.RUnlock()
+		if count == 0 {
+			continue
+		}
+		info := rs.controller.Interaction()
+		currID := ""
+		if info.Input != nil {
+			currID = info.Input.ID
+		}
+		if currID != lastID || info.PointerReady != lastReady {
+			lastID = currID
+			lastReady = info.PointerReady
+			rs.broadcast(wsEnvelope{Type: "interaction", Interaction: &info})
+		}
+
+		// Sync live macOS system volume/mute, lock screen & clamshell state every ~1.65s.
+		// On HDMI/DisplayPort passthrough TVs (hasSoftVol == false), preserve web-video volume
+		// instead of snapping the slider back to 100% / 50%!
+		tick++
+		if tick%3 == 0 {
+			vol, muted, hasSoftVol, okVol := coreAudioGetVolume()
+			if !okVol {
+				vol, muted = readSystemVolumeFresh()
+				hasSoftVol = true
+			}
+			locked := isMacScreenLocked()
+			clamshell := isMacClamshellClosedNoExternal()
+			snap := rs.controller.Snapshot()
+			volChanged := hasSoftVol && (vol != snap.Volume || muted != snap.Muted)
+			if volChanged || locked != snap.ScreenLocked || clamshell != snap.ClamshellClosed {
+				rs.controller.UpdateRuntime(func(s *State) {
+					if hasSoftVol {
+						s.Volume = vol
+						s.Muted = muted
+					}
+					s.ScreenLocked = locked
+					s.ClamshellClosed = clamshell
+				})
+			}
+		}
+	}
+}
+
+func (rs *RemoteServer) handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /ws", rs.handleWS)
+	mux.HandleFunc("GET /ws/screen", rs.handleScreenWS)
+	mux.HandleFunc("GET /ws/audio", rs.handleAudioWS)
+
+	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, rs.controller.Snapshot())
+	})
+
+	mux.HandleFunc("GET /api/interaction", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, rs.controller.Interaction())
+	})
+
+	mux.HandleFunc("GET /api/debug", func(w http.ResponseWriter, r *http.Request) {
+		pt := currentCursorPoint()
+		snap := rs.controller.Snapshot()
+		writeJSON(w, map[string]any{
+			"pointerReady":    pointerPermission(),
+			"screenLocked":    isMacScreenLocked(),
+			"clamshellClosed": isMacClamshellClosedNoExternal(),
+			"screenStream":    screenStreamDebugInfo(),
+			"usbBridge":    usbBridgeDebugInfo(),
+			"p2pBridge":    p2pBridgeDebugInfo(),
+			"cursor":       pt,
+			"pointerStats": getPointerTelemetry(),
+			"hidden":       snap.Hidden,
+			"fullScreen":   snap.FullScreen,
+			"screen":       snap.Screen,
+			"clients":      snap.RemoteClients,
+		})
+	})
+
+	mux.HandleFunc("POST /api/meta", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			URL string `json:"url"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			http.Error(w, "无效的网址请求", http.StatusBadRequest)
+			return
+		}
+		meta, err := rs.controller.FetchMeta(r.Context(), body.URL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, meta)
+	})
+
+	mux.HandleFunc("POST /api/command", func(w http.ResponseWriter, r *http.Request) {
+		var command Command
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&command); err != nil {
+			http.Error(w, "无效的操作", http.StatusBadRequest)
+			return
+		}
+		if decoder.Decode(new(any)) != io.EOF {
+			http.Error(w, "无效的操作", http.StatusBadRequest)
+			return
+		}
+		state, err := rs.controller.Send(command)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, state)
+	})
+
+	mux.HandleFunc("POST /api/wallpaper/upload", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name    string `json:"name"`
+			DataURL string `json:"dataUrl"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 36*1024*1024))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			http.Error(w, "无效的壁纸上传请求", http.StatusBadRequest)
+			return
+		}
+		state, err := rs.controller.UploadWallpaper(body.Name, body.DataURL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, state)
+	})
+
+	mux.HandleFunc("POST /api/wallpaper/url", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name string `json:"name"`
+			URL  string `json:"url"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			http.Error(w, "无效的图片链接请求", http.StatusBadRequest)
+			return
+		}
+		state, err := rs.controller.AddWallpaperURL(r.Context(), body.Name, body.URL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, state)
+	})
+
+	mux.HandleFunc("GET /wallpapers-custom/{filename}", func(w http.ResponseWriter, r *http.Request) {
+		filename := r.PathValue("filename")
+		if !validWallpaperFilename(filename) {
+			http.NotFound(w, r)
+			return
+		}
+		dir := wallpaperDir(rs.controller.cfgPath)
+		if dir == "" {
+			http.NotFound(w, r)
+			return
+		}
+		fullPath := filepath.Join(dir, filename)
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Content-Type", wallpaperContentType(filename))
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		_, _ = w.Write(data)
+	})
+
+	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		_, _ = w.Write([]byte(`{
+  "name": "Lounge",
+  "short_name": "Lounge",
+  "start_url": "/remote",
+  "display": "standalone",
+  "background_color": "#07080d",
+  "theme_color": "#07080d",
+  "orientation": "portrait"
+}`))
+	})
+
+	assets := http.FileServer(http.FS(rs.files))
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/remote" || r.URL.Path == "/remote/" {
+			data, err := fs.ReadFile(rs.files, "index.html")
+			if err != nil {
+				http.Error(w, "请先运行 bun run build:web", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			_, _ = w.Write(data)
+			return
+		}
+		assets.ServeHTTP(w, r)
+	})
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+			provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !rs.validToken(provided) {
+				http.Error(w, "配对码已过期，请重新扫描电视上的二维码", http.StatusUnauthorized)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (rs *RemoteServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	if !rs.validToken(token) {
+		http.Error(w, "配对码已过期，请重新扫描电视上的二维码", http.StatusUnauthorized)
+		return
+	}
+
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	if tcp, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
+
+	client := &wsClient{
+		conn: conn,
+		send: make(chan []byte, 64),
+	}
+
+	rs.mu.Lock()
+	rs.clients[client] = struct{}{}
+	count := len(rs.clients)
+	rs.mu.Unlock()
+	rs.controller.SetRemoteClients(count)
+
+	// Refresh live macOS volume & lock screen state on connect.
+	vol, muted := readSystemVolumeFresh()
+	locked := isMacScreenLocked()
+	clamshell := isMacClamshellClosedNoExternal()
+	snap := rs.controller.Snapshot()
+	if vol != snap.Volume || muted != snap.Muted || locked != snap.ScreenLocked || clamshell != snap.ClamshellClosed {
+		rs.controller.UpdateRuntime(func(s *State) {
+			s.Volume = vol
+			s.Muted = muted
+			s.ScreenLocked = locked
+			s.ClamshellClosed = clamshell
+		})
+	}
+
+	// Push initial state and interaction immediately.
+	initialState := rs.controller.Snapshot()
+	if data, err := json.Marshal(wsEnvelope{Type: "state", State: &initialState}); err == nil {
+		client.send <- data
+	}
+	initialInteraction := rs.controller.Interaction()
+	if data, err := json.Marshal(wsEnvelope{Type: "interaction", Interaction: &initialInteraction}); err == nil {
+		client.send <- data
+	}
+
+	// Writer goroutine
+	go func() {
+		ping := time.NewTicker(12 * time.Second)
+		defer ping.Stop()
+		for {
+			select {
+			case msg, ok := <-client.send:
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if !ok {
+					_ = conn.WriteMessage(websocket.CloseMessage, []byte{})
+					return
+				}
+				if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+					return
+				}
+			case <-ping.C:
+				_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	// Reader loop
+	defer func() {
+		rs.mu.Lock()
+		if _, exists := rs.clients[client]; exists {
+			delete(rs.clients, client)
+			close(client.send)
+		}
+		remaining := len(rs.clients)
+		rs.mu.Unlock()
+		_ = conn.Close()
+		rs.controller.SetRemoteClients(remaining)
+	}()
+
+	conn.SetReadLimit(65536)
+	_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		return nil
+	})
+
+	for {
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+
+		var msg wsInbound
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			continue
+		}
+		if msg.Move != nil {
+			_, _ = rs.controller.Send(Command{Kind: "pointer-move", DX: msg.Move[0], DY: msg.Move[1]})
+			continue
+		}
+		if msg.Scroll != nil {
+			_, _ = rs.controller.Send(Command{Kind: "pointer-scroll", DX: msg.Scroll[0], DY: msg.Scroll[1]})
+			continue
+		}
+		if msg.Type == "ping" {
+			if data, err := json.Marshal(wsEnvelope{Type: "pong"}); err == nil {
+				select {
+				case client.send <- data:
+				default:
+				}
+			}
+			continue
+		}
+		if msg.Type == "command" && msg.Command != nil {
+			cmd := *msg.Command
+			reqID := msg.RequestID
+			if isFastCommand(cmd.Kind) {
+				// Execute pointer/key commands immediately with zero overhead
+				if _, err := rs.controller.Send(cmd); err != nil {
+					rs.sendError(client, reqID, err.Error())
+				}
+			} else {
+				// Run slower navigation/metadata commands without blocking subsequent pointer moves
+				go func() {
+					if _, err := rs.controller.Send(cmd); err != nil {
+						rs.sendError(client, reqID, err.Error())
+					}
+				}()
+			}
+		}
+	}
+}
+
+func (rs *RemoteServer) sendError(client *wsClient, reqID, errMsg string) {
+	data, err := json.Marshal(wsEnvelope{Type: "error", Error: errMsg, RequestID: reqID})
+	if err != nil {
+		return
+	}
+	rs.mu.RLock()
+	_, alive := rs.clients[client]
+	if alive {
+		select {
+		case client.send <- data:
+		default:
+		}
+	}
+	rs.mu.RUnlock()
+}
+
+type scoredAddress struct {
+	url   string
+	score int
+}
+
+// discoverPairingURLs ranks real Wi-Fi / Ethernet LAN interfaces above virtual tunnels/bridges.
+func discoverPairingURLs(port, token string) []string {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return []string{}
+	}
+
+	var candidates []scoredAddress
+	seen := make(map[string]bool)
+
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		name := strings.ToLower(iface.Name)
+		if isVirtualInterface(name) {
+			continue
+		}
+		addrs, _ := iface.Addrs()
+		for _, addr := range addrs {
+			ip, _, err := net.ParseCIDR(addr.String())
+			if err != nil {
+				continue
+			}
+			v4 := ip.To4()
+			if v4 == nil || !v4.IsPrivate() || v4.IsLinkLocalUnicast() {
+				continue
+			}
+			// Skip CGNAT 100.64.0.0/10 (Tailscale/WireGuard)
+			if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+				continue
+			}
+			ipStr := v4.String()
+			if seen[ipStr] {
+				continue
+			}
+			seen[ipStr] = true
+
+			score := 50
+			switch {
+			case name == "en0":
+				score = 100
+			case strings.HasPrefix(name, "en"):
+				score = 90
+			case strings.HasPrefix(name, "eth") || strings.HasPrefix(name, "wlan"):
+				score = 80
+			}
+			if strings.HasPrefix(ipStr, "192.168.") {
+				score += 10
+			} else if strings.HasPrefix(ipStr, "10.") {
+				score += 5
+			}
+
+			candidates = append(candidates, scoredAddress{
+				url:   "http://" + net.JoinHostPort(ipStr, port) + "/remote#" + token,
+				score: score,
+			})
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].url < candidates[j].url
+	})
+
+	urls := make([]string, 0, len(candidates)+1)
+	for _, c := range candidates {
+		urls = append(urls, c.url)
+	}
+
+	// Offer mDNS .local URL as an extra resilient fallback when DHCP changes IP
+	if host, err := os.Hostname(); err == nil && host != "" {
+		cleanHost := strings.TrimSuffix(host, ".local")
+		if cleanHost != "" && !strings.ContainsAny(cleanHost, " /:\\") && len(urls) > 0 {
+			localURL := "http://" + net.JoinHostPort(cleanHost+".local", port) + "/remote#" + token
+			urls = append(urls, localURL)
+		}
+	}
+	return urls
+}
+
+func isVirtualInterface(name string) bool {
+	prefixes := []string{"utun", "awdl", "llw", "bridge", "docker", "veth", "anpi", "ap", "lo", "gif", "stf", "vmnet", "feth", "tailscale", "wg"}
+	for _, p := range prefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(value)
+}

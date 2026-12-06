@@ -1,0 +1,1548 @@
+import Combine
+import CryptoKit
+import Darwin
+import Foundation
+import Network
+
+struct DiscoveredMac: Identifiable, Equatable {
+    var id: String { name }
+    var name: String
+    var endpoint: NWEndpoint
+}
+
+enum ActiveTransport: Equatable {
+    case usb       // Native Apple usbmuxd USB-C reverse tunnel (<1ms)
+    case lanUDP    // Direct LAN Wi-Fi + 120Hz UDP pointer
+    case p2p       // Apple AWDL Peer-to-Peer Wi-Fi Direct (AirDrop protocol)
+    case lanWS     // Direct LAN Wi-Fi TCP/WS
+    case tailscale // Tailscale / VPN subnet tunnel
+    case ponte     // Surge Ponte remote mesh
+    case offline
+
+    var badgeText: String {
+        switch self {
+        case .usb: return "USB"
+        case .lanUDP: return "局域网"
+        case .p2p: return "AWDL 隔空"
+        case .lanWS: return "局域网 WS"
+        case .tailscale: return "Tailscale"
+        case .ponte: return "Surge Ponte"
+        case .offline: return "重连中"
+        }
+    }
+
+    var detailText: String {
+        switch self {
+        case .usb: return "USB-C 有线直连（<1ms）"
+        case .lanUDP: return "局域网直连（UDP 120Hz）"
+        case .p2p: return "隔空点对点直连（AWDL / AirDrop 协议）"
+        case .lanWS: return "局域网直连（WebSocket）"
+        case .tailscale: return "Tailscale 隧道直连"
+        case .ponte: return "Surge Ponte 远程通道"
+        case .offline: return "等待连接"
+        }
+    }
+}
+
+@MainActor
+final class RemoteClient: ObservableObject {
+    @Published var state = TVState()
+    @Published var interaction = InteractionInfo()
+    @Published var connected = false
+    @Published var udpActive = false
+    @Published var lastError: String? = nil
+    @Published var toast: String? = nil
+    @Published var discovered: [DiscoveredMac] = []
+
+    // Auto-priority direct transports (Priority: USB > LAN UDP > AWDL P2P > Surge Ponte)
+    @Published var usbConnected = false
+    @Published var usbLocalPort = 0
+    @Published var p2pAvailable = false
+    @Published var p2pLocalPort = 0
+    @Published var p2pPeerName = ""
+    @Published var p2pUDPActive = false
+    @Published var activeTransport: ActiveTransport = .offline
+    @Published var activeHost: String = ""
+    @Published var activePort: Int = 47831
+    @Published var activeRouteKey: String = ""
+    @Published var clamshellKeepaliveActive: Bool = false
+    @Published var isManuallyDisconnected: Bool = false
+
+    // Multi-Mac device profiles (supports switching seamlessly between 2+ Macs)
+    @Published var profiles: [SavedMacProfile] = []
+    @Published var activeProfileID: String = ""
+
+    #if targetEnvironment(macCatalyst)
+    @Published var allowSelfLoopbackOverride: Bool = false
+
+    private static let localMachineNames: Set<String> = {
+        var names = Set<String>()
+        func addName(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { return }
+            names.insert(clean)
+            if clean.hasSuffix(".local") {
+                names.insert(String(clean.dropLast(".local".count)))
+            }
+        }
+        addName(ProcessInfo.processInfo.hostName)
+        var buf = [CChar](repeating: 0, count: 256)
+        if gethostname(&buf, buf.count) == 0 {
+            addName(String(cString: buf))
+        }
+        return names
+    }()
+
+    private static func currentLocalIPv4Addresses() -> Set<String> {
+        var result = Set<String>(["127.0.0.1", "localhost", "::1"])
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return result }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            if let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    result.insert(String(cString: hostBuf))
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return result
+    }
+
+    /// True when the Mac Catalyst remote client is pointing back at the SAME Mac running it
+    /// (which would cause a cursor feedback loop / jitter if pointer injection were active).
+    var isSelfLoopback: Bool {
+        let localIPs = Self.currentLocalIPv4Addresses()
+        let checkHosts = activeHost.isEmpty || activeHost == "127.0.0.1"
+            ? configuredHosts
+            : [activeHost]
+        for h in checkHosts {
+            let cleanHost = Self.splitHostPort(h, defaultPort: tcpPort).host.lowercased()
+            if cleanHost.isEmpty { continue }
+            if localIPs.contains(cleanHost) {
+                return true
+            }
+            let strippedLocal = cleanHost.hasSuffix(".local") ? String(cleanHost.dropLast(".local".count)) : cleanHost
+            let strippedPonte = cleanHost.hasSuffix(".sgponte") ? String(cleanHost.dropLast(".sgponte".count)) : cleanHost
+            if Self.localMachineNames.contains(cleanHost)
+                || Self.localMachineNames.contains(strippedLocal)
+                || Self.localMachineNames.contains(strippedPonte) {
+                return true
+            }
+        }
+        if let remoteHost = state.hostName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !remoteHost.isEmpty {
+            let stripped = remoteHost.hasSuffix(".local") ? String(remoteHost.dropLast(".local".count)) : remoteHost
+            if Self.localMachineNames.contains(remoteHost) || Self.localMachineNames.contains(stripped) {
+                return true
+            }
+        }
+        return false
+    }
+
+    var selfLoopbackProtected: Bool {
+        isSelfLoopback && !allowSelfLoopbackOverride
+    }
+    #else
+    var isSelfLoopback: Bool { false }
+    var selfLoopbackProtected: Bool { false }
+    #endif
+
+    var activeProfile: SavedMacProfile? {
+        profiles.first(where: { $0.id == activeProfileID })
+    }
+
+    var activeDeviceDisplayName: String {
+        if let p = activeProfile {
+            return p.displayName
+        }
+        if let hn = state.hostName, !hn.isEmpty {
+            return hn
+        }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleanHost.isEmpty ? "Lounge" : cleanHost
+    }
+
+    private var isSwitchingProfile = false
+    private static let profilesDefaultsKey = "lr.profiles.v1"
+    private static let activeProfileDefaultsKey = "lr.activeProfileID"
+    private static let legacyProfileDefaultsKey = "lr.legacyProfileID"
+
+    var isPonteHost: Bool {
+        let target = activeHost.isEmpty ? host : activeHost
+        return Self.isPonteAddress(target)
+    }
+
+    static func isPonteAddress(_ rawHost: String) -> Bool {
+        splitHostPort(rawHost, defaultPort: 47831).host.lowercased().hasSuffix(".sgponte")
+    }
+
+    /// Parses optional `host:port` (preserving bare IPv6 literals) cleanly without breaking hostnames.
+    static func splitHostPort(_ raw: String, defaultPort: Int) -> (host: String, port: Int) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", defaultPort) }
+        if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
+            let h = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+            let rest = trimmed[trimmed.index(after: closeIdx)...]
+            if rest.hasPrefix(":"), let p = Int(rest.dropFirst()), p > 0 {
+                return (h, p)
+            }
+            return (h, defaultPort)
+        }
+        if let colon = trimmed.firstIndex(of: ":"),
+           trimmed.lastIndex(of: ":") == colon,
+           let p = Int(trimmed[trimmed.index(after: colon)...]),
+           p > 0 {
+            return (String(trimmed[..<colon]), p)
+        }
+        return (trimmed, defaultPort)
+    }
+
+    /// Human-readable address kind label for the multi-address editor UI.
+    static func addressKindTag(for rawHost: String) -> String {
+        let h = splitHostPort(rawHost, defaultPort: 47831).host.lowercased()
+        if h.hasSuffix(".sgponte") { return "Surge Ponte" }
+        if h.hasSuffix(".ts.net") || h.hasPrefix("fd7a:115c:a1e0:") { return "Tailscale" }
+        var addr = in_addr()
+        if inet_pton(AF_INET, h, &addr) == 1 {
+            let val = UInt32(bigEndian: addr.s_addr)
+            let o1 = (val >> 24) & 0xFF
+            let o2 = (val >> 16) & 0xFF
+            if o1 == 100 && (o2 & 0xC0) == 64 { return "Tailscale" }
+            if o1 == 10 || (o1 == 172 && (16...31).contains(o2)) || (o1 == 192 && o2 == 168) {
+                return "局域网 / Tailscale"
+            }
+        }
+        return "直连"
+    }
+
+    /// All configured addresses for the active Mac (primary + optional backup addresses), deduplicated.
+    var configuredHosts: [String] {
+        SavedMacProfile.normalizeHostList([host] + extraHosts)
+    }
+
+    /// Best host to reach Apple Screen Sharing (port 5900) for unlocking Mac lock screen.
+    var unlockTargetHost: String {
+        if !activeHost.isEmpty && activeHost != "127.0.0.1" {
+            return Self.splitHostPort(activeHost, defaultPort: tcpPort).host
+        }
+        if let first = configuredHosts.first {
+            return Self.splitHostPort(first, defaultPort: tcpPort).host
+        }
+        return host
+    }
+
+    // Persisted connection settings (fixed ports: TCP 47831, UDP 47832; works on LAN, USB, AWDL, Tailscale & Surge Ponte)
+    @Published var host: String {
+        didSet {
+            UserDefaults.standard.set(host, forKey: "lr.host")
+            routeCooldownUntil.removeAll()
+            if oldValue != host {
+                releaseClamshellKeepalive()
+                #if targetEnvironment(macCatalyst)
+                allowSelfLoopbackOverride = false
+                #endif
+            }
+        }
+    }
+    @Published var extraHosts: [String] = []
+    @Published var tcpPort: Int {
+        didSet { UserDefaults.standard.set(tcpPort, forKey: "lr.tcpPort") }
+    }
+    @Published var udpPort: Int {
+        didSet { UserDefaults.standard.set(udpPort, forKey: "lr.udpPort") }
+    }
+    @Published var token: String {
+        didSet {
+            UserDefaults.standard.set(token, forKey: "lr.token")
+            tokenDigest8 = Self.computeTag(token)
+            #if !targetEnvironment(macCatalyst)
+            usbBridge.updateToken(token)
+            #endif
+            p2pBridge.updateToken(token)
+        }
+    }
+    @Published var preferUDP: Bool {
+        didSet {
+            UserDefaults.standard.set(preferUDP, forKey: "lr.preferUDP")
+            guard !isSwitchingProfile else { return }
+            syncActiveProfileFlags()
+            if preferUDP && currentRouteKind == .lan && !activeHost.isEmpty {
+                setupUDP()
+            } else {
+                closeUDP()
+            }
+            refreshPublishedTransport()
+        }
+    }
+    @Published var autoDirectTransport: Bool {
+        didSet {
+            UserDefaults.standard.set(autoDirectTransport, forKey: "lr.autoDirectTransport")
+            guard !isSwitchingProfile else { return }
+            syncActiveProfileFlags()
+            routeCooldownUntil.removeAll()
+            evaluatePreferredRoute(forceReconnect: true)
+        }
+    }
+    @Published var trackpadSensitivity: Double {
+        didSet {
+            UserDefaults.standard.set(trackpadSensitivity, forKey: "lr.trackpadSensitivity")
+        }
+    }
+
+    private let usbBridge = USBDirectBridge()
+    private let p2pBridge = P2PDirectBridge()
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "lr.net.pathmonitor", qos: .utility)
+    private var isCellularOnlyPath: Bool = false
+    private var clamshellKeepalive: RFBKeepaliveSession?
+    private var clamshellKeepaliveAttachedAt: TimeInterval = 0
+    private var clamshellBackgroundReleaseTask: Task<Void, Never>?
+    private var routeCooldownUntil: [String: TimeInterval] = [:]
+    private let routeCooldownSec: TimeInterval = 30.0
+    private var lastCooldownReset: TimeInterval = 0
+
+    private enum RouteKind: String {
+        case usb, lan, p2p, ponte
+    }
+    private var currentRouteKind: RouteKind = .lan
+    private var currentRouteTier: Int = 99
+
+    private var tokenDigest8 = Data(count: 8)
+    private var wsTask: URLSessionWebSocketTask?
+    private var hasReceivedStateOnCurrentSocket = false
+    private let session: URLSession
+    private var udpConn: NWConnection?
+    private let udpQueue = DispatchQueue(label: "lr.udp.pointer", qos: .userInteractive)
+    private var udpProbeGeneration: UInt64 = 0
+    private var udpExpectedPong: Data = Data()
+    private var bonjourBrowser: NWBrowser?
+    private var reconnectTask: Task<Void, Never>?
+    private var routeFailoverTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+    private var lastWSVolumeSendTime: TimeInterval = 0
+    private var pendingWSVolume: Int? = nil
+    private var volumeFlushTask: Task<Void, Never>?
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.waitsForConnectivity = false
+        self.session = URLSession(configuration: cfg)
+
+        let savedHost = UserDefaults.standard.string(forKey: "lr.host") ?? ""
+        let savedTCP = UserDefaults.standard.integer(forKey: "lr.tcpPort")
+        let savedUDP = UserDefaults.standard.integer(forKey: "lr.udpPort")
+        let savedToken = UserDefaults.standard.string(forKey: "lr.token") ?? ""
+        let savedPrefUDP = UserDefaults.standard.object(forKey: "lr.preferUDP") as? Bool ?? true
+        let savedAutoDirect = UserDefaults.standard.object(forKey: "lr.autoDirectTransport") as? Bool ?? true
+        let savedSens = UserDefaults.standard.object(forKey: "lr.trackpadSensitivity") as? Double ?? 1.45
+
+        var loadedProfiles: [SavedMacProfile] = []
+        if let rawData = UserDefaults.standard.data(forKey: Self.profilesDefaultsKey),
+           let decoded = try? JSONDecoder().decode([SavedMacProfile].self, from: rawData) {
+            loadedProfiles = decoded
+        }
+        var loadedActiveID = UserDefaults.standard.string(forKey: Self.activeProfileDefaultsKey) ?? ""
+
+        // Zero-loss automatic migration for existing single-Mac installations
+        if loadedProfiles.isEmpty && !savedHost.isEmpty && !savedToken.isEmpty {
+            let legacyUser = UserDefaults.standard.string(forKey: "lr.macUser") ?? ""
+            let initialName = Self.defaultProfileName(for: savedHost)
+            let migrated = SavedMacProfile(
+                name: initialName,
+                host: savedHost,
+                tcpPort: savedTCP > 0 ? savedTCP : 47831,
+                udpPort: savedUDP > 0 ? savedUDP : 47832,
+                token: savedToken,
+                username: legacyUser,
+                preferUDP: savedPrefUDP,
+                autoDirectTransport: savedAutoDirect
+            )
+            loadedProfiles = [migrated]
+            loadedActiveID = migrated.id
+            UserDefaults.standard.set(migrated.id, forKey: Self.legacyProfileDefaultsKey)
+            if let enc = try? JSONEncoder().encode(loadedProfiles) {
+                UserDefaults.standard.set(enc, forKey: Self.profilesDefaultsKey)
+            }
+            UserDefaults.standard.set(loadedActiveID, forKey: Self.activeProfileDefaultsKey)
+        }
+
+        let selectedProfile = loadedProfiles.first(where: { $0.id == loadedActiveID }) ?? loadedProfiles.first
+        if let p = selectedProfile {
+            loadedActiveID = p.id
+            let list = p.allHosts
+            self.host = list.first ?? p.host
+            self.extraHosts = Array(list.dropFirst())
+            self.tcpPort = p.tcpPort > 0 ? p.tcpPort : 47831
+            self.udpPort = p.udpPort > 0 ? p.udpPort : 47832
+            self.token = p.token
+            self.preferUDP = p.preferUDP
+            self.autoDirectTransport = p.autoDirectTransport
+        } else {
+            self.host = savedHost
+            self.extraHosts = []
+            self.tcpPort = savedTCP > 0 ? savedTCP : 47831
+            self.udpPort = savedUDP > 0 ? savedUDP : 47832
+            self.token = savedToken
+            self.preferUDP = savedPrefUDP
+            self.autoDirectTransport = savedAutoDirect
+        }
+
+        self.profiles = loadedProfiles
+        self.activeProfileID = loadedActiveID
+        self.trackpadSensitivity = max(0.6, min(2.8, savedSens))
+        self.tokenDigest8 = Self.computeTag(self.token)
+        self.activeHost = self.host
+        self.activePort = self.tcpPort
+
+        setupDirectTransports()
+        startBonjourDiscovery()
+        if (!self.host.isEmpty || self.autoDirectTransport) && !self.token.isEmpty {
+            evaluatePreferredRoute(forceReconnect: true)
+        }
+    }
+
+    private func setupDirectTransports() {
+        #if !targetEnvironment(macCatalyst)
+        usbBridge.onStateChanged = { [weak self] isConn, port in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasUSB = self.usbConnected
+                self.usbConnected = isConn && port > 0
+                self.usbLocalPort = isConn ? port : 0
+                if self.usbConnected && !wasUSB && self.autoDirectTransport {
+                    Haptics.shared.success()
+                }
+                self.evaluatePreferredRoute(forceReconnect: false)
+            }
+        }
+        usbBridge.updateToken(token)
+        usbBridge.start()
+        #endif
+
+        p2pBridge.onStateChanged = { [weak self] ready, port, name, udpOK in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.p2pAvailable = ready && port > 0
+                self.p2pLocalPort = ready ? port : 0
+                self.p2pPeerName = ready ? name : ""
+                self.p2pUDPActive = ready && udpOK
+                self.evaluatePreferredRoute(forceReconnect: false)
+            }
+        }
+        p2pBridge.updateToken(token)
+        p2pBridge.start()
+
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let cellularOnly = path.usesInterfaceType(.cellular)
+                && !path.usesInterfaceType(.wifi)
+                && !path.usesInterfaceType(.wiredEthernet)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let changed = self.isCellularOnlyPath != cellularOnly
+                self.isCellularOnlyPath = cellularOnly
+                if changed {
+                    self.routeCooldownUntil.removeAll()
+                }
+                self.evaluatePreferredRoute(forceReconnect: false)
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
+    }
+
+    func handleForegroundResume() {
+        clamshellBackgroundReleaseTask?.cancel()
+        clamshellBackgroundReleaseTask = nil
+        #if !targetEnvironment(macCatalyst)
+        usbBridge.handleForegroundResume()
+        #endif
+        p2pBridge.handleForegroundResume()
+        // Allow retrying cooled-down routes on resume (e.g. returning home from cellular/hotel!)
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastCooldownReset > 15.0 {
+            lastCooldownReset = now
+            routeCooldownUntil.removeAll()
+        }
+        if !isManuallyDisconnected && !token.isEmpty {
+            evaluatePreferredRoute(forceReconnect: !connected)
+        } else {
+            refreshPublishedTransport()
+        }
+    }
+
+    /// Gracefully releases the zero-traffic 5900 Clamshell keepalive 30s after backgrounding,
+    /// so quick app switches (e.g. replying to a message) don't re-lock Mac while putting the
+    /// phone away safely hands Mac back to DarkWake + Lock Screen.
+    func handleBackgroundTransition() {
+        guard clamshellKeepalive != nil else { return }
+        clamshellBackgroundReleaseTask?.cancel()
+        clamshellBackgroundReleaseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard let self, !Task.isCancelled else { return }
+            self.releaseClamshellKeepalive()
+        }
+    }
+
+    func attachClamshellKeepalive(_ session: RFBKeepaliveSession) {
+        clamshellBackgroundReleaseTask?.cancel()
+        clamshellBackgroundReleaseTask = nil
+        if let old = clamshellKeepalive, old !== session {
+            clamshellKeepalive = nil
+            old.stop()
+        }
+        clamshellKeepalive = session
+        clamshellKeepaliveAttachedAt = ProcessInfo.processInfo.systemUptime
+        clamshellKeepaliveActive = true
+        session.start { [weak self, weak session] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.clamshellKeepalive === session {
+                    self.clamshellKeepalive = nil
+                    self.clamshellKeepaliveActive = false
+                }
+            }
+        }
+    }
+
+    func releaseClamshellKeepalive() {
+        clamshellBackgroundReleaseTask?.cancel()
+        clamshellBackgroundReleaseTask = nil
+        if let current = clamshellKeepalive {
+            clamshellKeepalive = nil
+            current.stop()
+        }
+        clamshellKeepaliveActive = false
+    }
+
+    private struct RouteCandidate {
+        let kind: RouteKind
+        let host: String
+        let port: Int
+        let tier: Int // 1=USB, 2=True LAN, 3=AWDL, 4=Tailscale, 5=Surge Ponte
+        var key: String { "\(kind.rawValue):\(host):\(port)" }
+    }
+
+    /// Auto-tiers every available path for the active Mac with zero hardcoding:
+    ///   Tier 1: USB Direct (<1ms)
+    ///   Tier 2: True Local LAN Wi-Fi (same subnet as physical en*)
+    ///   Tier 3: Apple AWDL Peer-to-Peer (AirDrop protocol, token-verified)
+    ///   Tier 4: Tailscale / Off-LAN Subnet Tunnel
+    ///   Tier 5: Surge Ponte (*.sgponte)
+    private func rankedRoutes() -> [RouteCandidate] {
+        guard !token.isEmpty else { return [] }
+        var localLAN: [RouteCandidate] = []
+        var tailscale: [RouteCandidate] = []
+        var ponte: [RouteCandidate] = []
+
+        for raw in configuredHosts {
+            let hp = Self.splitHostPort(raw, defaultPort: tcpPort)
+            guard !hp.host.isEmpty else { continue }
+            if Self.isPonteAddress(hp.host) {
+                ponte.append(RouteCandidate(kind: .ponte, host: hp.host, port: hp.port, tier: 5))
+            } else if Self.isTailscaleOrOffLanTunnel(host: hp.host, isCellularOnly: isCellularOnlyPath) {
+                tailscale.append(RouteCandidate(kind: .lan, host: hp.host, port: hp.port, tier: 4))
+            } else {
+                localLAN.append(RouteCandidate(kind: .lan, host: hp.host, port: hp.port, tier: 2))
+            }
+        }
+
+        var out: [RouteCandidate] = []
+        if autoDirectTransport && usbConnected && usbLocalPort > 0 {
+            out.append(RouteCandidate(kind: .usb, host: "127.0.0.1", port: usbLocalPort, tier: 1))
+        }
+        out.append(contentsOf: localLAN)
+        if autoDirectTransport && p2pAvailable && p2pLocalPort > 0 {
+            out.append(RouteCandidate(kind: .p2p, host: "127.0.0.1", port: p2pLocalPort, tier: 3))
+        }
+        out.append(contentsOf: tailscale)
+        out.append(contentsOf: ponte)
+        return out
+    }
+
+    private func chooseRoute() -> RouteCandidate? {
+        let candidates = rankedRoutes()
+        guard !candidates.isEmpty else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        routeCooldownUntil = routeCooldownUntil.filter { $0.value > now }
+
+        if let best = candidates.first(where: { routeCooldownUntil[$0.key] == nil }) {
+            return best
+        }
+        // Every candidate failed within the cooldown window: clear cooldowns and restart from top tier
+        routeCooldownUntil.removeAll()
+        return candidates.first
+    }
+
+    private func evaluatePreferredRoute(forceReconnect: Bool) {
+        if isManuallyDisconnected {
+            refreshPublishedTransport()
+            return
+        }
+        guard let target = chooseRoute() else {
+            refreshPublishedTransport()
+            return
+        }
+
+        // Sticky session: while already connected, NEVER thrash between equal-tier addresses.
+        // Only promote automatically when a strictly higher-priority tier becomes available
+        // (e.g., plugging in USB, arriving on home Wi-Fi, or verifying nearby AWDL over 5G Tailscale).
+        if connected && !forceReconnect {
+            let liveCandidates = rankedRoutes()
+            if let currentLive = liveCandidates.first(where: { $0.key == activeRouteKey }) {
+                currentRouteTier = currentLive.tier
+                if target.tier >= currentLive.tier {
+                    refreshPublishedTransport()
+                    return
+                }
+            }
+        }
+
+        if forceReconnect || target.key != activeRouteKey || (!connected && wsTask == nil) {
+            currentRouteKind = target.kind
+            currentRouteTier = target.tier
+            activeHost = target.host
+            activePort = target.port
+            activeRouteKey = target.key
+            connectToActiveRoute()
+        } else {
+            refreshPublishedTransport()
+        }
+    }
+
+    private func refreshPublishedTransport() {
+        guard connected else {
+            activeTransport = .offline
+            return
+        }
+        switch currentRouteKind {
+        case .usb:
+            activeTransport = .usb
+        case .p2p:
+            activeTransport = .p2p
+        case .ponte:
+            activeTransport = .ponte
+        case .lan:
+            if Self.isTailscaleOrOffLanTunnel(host: activeHost, isCellularOnly: isCellularOnlyPath) {
+                activeTransport = .tailscale
+            } else {
+                activeTransport = udpActive ? .lanUDP : .lanWS
+            }
+        }
+    }
+
+    /// Ultra-lightweight, zero-hardcoding check (no timers, no extra probes):
+    /// 1) Tailscale MagicDNS (*.ts.net), CGNAT 100.64.0.0/10, or Tailscale IPv6 ULA fd7a:115c:a1e0::/48
+    /// 2) RFC1918 private IPv4 reached over cellular (5G/4G) or outside every local en* interface subnet
+    private static func isTailscaleOrOffLanTunnel(host rawHost: String, isCellularOnly: Bool) -> Bool {
+        let clean = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return false }
+        if clean.hasSuffix(".ts.net") || clean.hasPrefix("fd7a:115c:a1e0:") {
+            return true
+        }
+        var targetAddr = in_addr()
+        guard inet_pton(AF_INET, clean, &targetAddr) == 1 else {
+            return false
+        }
+        let targetHostOrder = UInt32(bigEndian: targetAddr.s_addr)
+        let o1 = (targetHostOrder >> 24) & 0xFF
+        let o2 = (targetHostOrder >> 16) & 0xFF
+
+        // RFC 6598 CGNAT 100.64.0.0/10 (standard Tailscale IPv4 range)
+        if o1 == 100 && (o2 & 0xC0) == 64 {
+            return true
+        }
+
+        // Only inspect LAN vs tunnel for RFC 1918 private IPv4 addresses
+        let isRFC1918 = (o1 == 10)
+            || (o1 == 172 && (16...31).contains(o2))
+            || (o1 == 192 && o2 == 168)
+        guard isRFC1918 else { return false }
+
+        if isCellularOnly {
+            return true
+        }
+
+        // Compare target against local physical en* IPv4 subnets (bitmask check via getifaddrs)
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return false }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var sawPhysicalEN = false
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback,
+               let namePtr = cur.pointee.ifa_name,
+               String(cString: namePtr).hasPrefix("en"),
+               let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+               let nm = cur.pointee.ifa_netmask, nm.pointee.sa_family == UInt8(AF_INET) {
+                sawPhysicalEN = true
+                let localIP = UInt32(bigEndian: sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr })
+                let mask = UInt32(bigEndian: nm.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr })
+                if mask != 0 && (targetHostOrder & mask) == (localIP & mask) {
+                    return false // Genuine same-subnet local LAN
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return sawPhysicalEN
+    }
+
+    private static func computeTag(_ token: String) -> Data {
+        let digest = SHA256.hash(data: Data(token.utf8))
+        return Data(digest.prefix(8))
+    }
+
+    func showToast(_ message: String) {
+        toast = message
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(2.8))
+            if !Task.isCancelled { toast = nil }
+        }
+    }
+
+    // MARK: - Multi-Mac Profile Management
+
+    private static func defaultProfileName(for rawHost: String) -> String {
+        let clean = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return "我的 Mac" }
+        if clean.lowercased().hasSuffix(".sgponte") {
+            let short = String(clean.dropLast(".sgponte".count))
+            return short.isEmpty ? clean : short
+        }
+        return clean
+    }
+
+    private func persistProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: Self.profilesDefaultsKey)
+        }
+        UserDefaults.standard.set(activeProfileID, forKey: Self.activeProfileDefaultsKey)
+    }
+
+    private func syncActiveProfileFlags() {
+        guard let idx = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+        profiles[idx].preferUDP = preferUDP
+        profiles[idx].autoDirectTransport = autoDirectTransport
+        persistProfiles()
+    }
+
+    func isLegacyProfile(_ profileID: String?) -> Bool {
+        guard let id = profileID, !id.isEmpty else { return false }
+        return UserDefaults.standard.string(forKey: Self.legacyProfileDefaultsKey) == id
+    }
+
+    func pauseConnection() {
+        isManuallyDisconnected = true
+        releaseClamshellKeepalive()
+        disconnect(clearReconnect: true)
+        lastError = nil
+        showToast("已暂时断开「\(activeDeviceDisplayName)」")
+    }
+
+    func resumeConnection() {
+        isManuallyDisconnected = false
+        connect()
+        showToast("正在重新连接「\(activeDeviceDisplayName)」")
+    }
+
+    func switchProfile(_ profile: SavedMacProfile) {
+        isManuallyDisconnected = false
+        releaseClamshellKeepalive()
+        disconnect(clearReconnect: true)
+
+        state = TVState()
+        interaction = InteractionInfo()
+        lastError = nil
+        activeRouteKey = ""
+        #if targetEnvironment(macCatalyst)
+        allowSelfLoopbackOverride = false
+        #endif
+
+        isSwitchingProfile = true
+        activeProfileID = profile.id
+        let list = profile.allHosts
+        host = list.first ?? profile.host
+        extraHosts = Array(list.dropFirst())
+        tcpPort = profile.tcpPort > 0 ? profile.tcpPort : 47831
+        udpPort = profile.udpPort > 0 ? profile.udpPort : 47832
+        token = profile.token
+        preferUDP = profile.preferUDP
+        autoDirectTransport = profile.autoDirectTransport
+        isSwitchingProfile = false
+        routeCooldownUntil.removeAll()
+
+        persistProfiles()
+        connect()
+        Haptics.shared.success()
+        showToast("已切换到「\(profile.displayName)」")
+    }
+
+    @discardableResult
+    func upsertProfile(
+        id: String? = nil,
+        name: String,
+        host: String,
+        extraHosts: [String]? = nil,
+        tcpPort: Int,
+        udpPort: Int,
+        token: String,
+        username: String? = nil,
+        preferUDP: Bool,
+        autoDirectTransport: Bool,
+        mergeHostIntoExisting: Bool = false,
+        activate: Bool = true
+    ) -> SavedMacProfile {
+        let initialList = SavedMacProfile.normalizeHostList([host] + (extraHosts ?? []))
+        let cleanHost = initialList.first ?? host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExtra = Array(initialList.dropFirst())
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = cleanName.isEmpty ? Self.defaultProfileName(for: cleanHost) : cleanName
+        let safeTCP = tcpPort > 0 ? tcpPort : 47831
+        let safeUDP = udpPort > 0 ? udpPort : 47832
+
+        let targetIdx: Int?
+        if let id, let idx = profiles.firstIndex(where: { $0.id == id }) {
+            targetIdx = idx
+        } else if id == nil, let idx = profiles.firstIndex(where: {
+            !cleanToken.isEmpty && $0.token == cleanToken
+        }) {
+            targetIdx = idx
+        } else {
+            targetIdx = nil
+        }
+
+        let result: SavedMacProfile
+        if let idx = targetIdx {
+            profiles[idx].name = resolvedName
+            if mergeHostIntoExisting {
+                let merged = SavedMacProfile.normalizeHostList([cleanHost] + cleanExtra + profiles[idx].allHosts)
+                profiles[idx].host = merged.first ?? cleanHost
+                let mergedExtra = Array(merged.dropFirst())
+                profiles[idx].extraHosts = mergedExtra.isEmpty ? nil : mergedExtra
+            } else {
+                profiles[idx].host = cleanHost
+                profiles[idx].extraHosts = cleanExtra.isEmpty ? nil : cleanExtra
+            }
+            profiles[idx].tcpPort = safeTCP
+            profiles[idx].udpPort = safeUDP
+            profiles[idx].token = cleanToken
+            if let username, !username.isEmpty {
+                profiles[idx].username = username
+            }
+            profiles[idx].preferUDP = preferUDP
+            profiles[idx].autoDirectTransport = autoDirectTransport
+            result = profiles[idx]
+        } else {
+            let created = SavedMacProfile(
+                name: resolvedName,
+                host: cleanHost,
+                extraHosts: cleanExtra.isEmpty ? nil : cleanExtra,
+                tcpPort: safeTCP,
+                udpPort: safeUDP,
+                token: cleanToken,
+                username: username ?? "",
+                preferUDP: preferUDP,
+                autoDirectTransport: autoDirectTransport
+            )
+            profiles.append(created)
+            result = created
+        }
+
+        persistProfiles()
+        if activate {
+            switchProfile(result)
+        }
+        return result
+    }
+
+    func renameProfile(id: String, name: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        profiles[idx].name = trimmed
+        persistProfiles()
+    }
+
+    func updateActiveProfileUsername(_ username: String) {
+        let clean = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let idx = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+        if profiles[idx].username != clean {
+            profiles[idx].username = clean
+            persistProfiles()
+        }
+    }
+
+    func deleteProfile(id: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let removed = profiles.remove(at: idx)
+        if !removed.username.isEmpty {
+            UnlockKeychain.delete(
+                account: removed.username,
+                profileID: removed.id,
+                deleteLegacy: isLegacyProfile(removed.id)
+            )
+        }
+        if activeProfileID == id {
+            if let next = profiles.first {
+                switchProfile(next)
+            } else {
+                releaseClamshellKeepalive()
+                disconnect(clearReconnect: true)
+                state = TVState()
+                interaction = InteractionInfo()
+                activeProfileID = ""
+                isSwitchingProfile = true
+                host = ""
+                extraHosts = []
+                token = ""
+                isSwitchingProfile = false
+                persistProfiles()
+            }
+        } else {
+            persistProfiles()
+        }
+        showToast("已移除「\(removed.displayName)」")
+    }
+
+    /// Accepts either a full QR pairing URL (`http://192.168.1.5:47831/remote#<token>`)
+    /// or a manual Surge Ponte URL. Automatically adds a new device when scanning a different Mac!
+    func applyPairingURL(_ raw: String, addAsNew: Bool = false) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let h = url.host, !h.isEmpty else {
+            return false
+        }
+        let parsedPort = url.port ?? 47831
+        let parsedToken = (url.fragment?.isEmpty == false) ? (url.fragment ?? "") : token
+
+        // If the scanned Mac has a different token from our current Mac (or caller requested addAsNew),
+        // create/match a dedicated profile instead of overwriting the existing Mac!
+        let existingByToken = profiles.first(where: { !parsedToken.isEmpty && $0.token == parsedToken })
+        let targetID: String?
+        if let matched = existingByToken {
+            targetID = matched.id
+        } else if addAsNew || (!activeProfileID.isEmpty && !token.isEmpty && parsedToken != token) {
+            targetID = nil
+        } else {
+            targetID = activeProfileID.isEmpty ? nil : activeProfileID
+        }
+
+        let existingName = targetID.flatMap { tid in profiles.first(where: { $0.id == tid })?.name } ?? ""
+        upsertProfile(
+            id: targetID,
+            name: existingName,
+            host: h,
+            tcpPort: parsedPort,
+            udpPort: 47832,
+            token: parsedToken,
+            preferUDP: preferUDP,
+            autoDirectTransport: autoDirectTransport,
+            mergeHostIntoExisting: targetID != nil,
+            activate: true
+        )
+        return true
+    }
+
+    func connect() {
+        isManuallyDisconnected = false
+        routeCooldownUntil.removeAll()
+        evaluatePreferredRoute(forceReconnect: true)
+    }
+
+    private func connectToActiveRoute() {
+        disconnect(clearReconnect: true)
+        guard !activeHost.isEmpty, activePort > 0, !token.isEmpty else { return }
+
+        var comps = URLComponents()
+        comps.scheme = "ws"
+        comps.host = activeHost
+        comps.port = activePort
+        comps.path = "/ws"
+        comps.queryItems = [URLQueryItem(name: "token", value: token)]
+        guard let url = comps.url else { return }
+
+        let task = session.webSocketTask(with: url)
+        wsTask = task
+        hasReceivedStateOnCurrentSocket = false
+        lastError = nil
+        task.resume()
+        receiveLoop(for: task)
+
+        // Direct LAN & Tailscale use raw UDP 47832; USB uses LRMUX fast-lane; AWDL uses P2P UDP; Ponte is TCP-only.
+        if currentRouteKind == .lan && preferUDP && !activeHost.isEmpty {
+            setupUDP()
+        } else {
+            closeUDP()
+        }
+
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, let current = self.wsTask else { break }
+                current.send(.string("{\"type\":\"ping\"}")) { _ in }
+            }
+        }
+
+        // Sequential 2.5s fast failover: if current candidate hangs while another address/path exists,
+        // cool down this route for 30s and advance seamlessly to the next tier (e.g. Tailscale -> Ponte).
+        routeFailoverTask?.cancel()
+        routeFailoverTask = nil
+        let attemptedKey = activeRouteKey
+        let candidateCount = rankedRoutes().count
+        if candidateCount > 1 {
+            routeFailoverTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(2500))
+                guard let self, !Task.isCancelled else { return }
+                if self.activeRouteKey == attemptedKey && !self.connected && !self.isManuallyDisconnected {
+                    self.routeCooldownUntil[attemptedKey] = ProcessInfo.processInfo.systemUptime + self.routeCooldownSec
+                    self.evaluatePreferredRoute(forceReconnect: true)
+                }
+            }
+        }
+    }
+
+    func disconnect(clearReconnect: Bool = true) {
+        if clearReconnect {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
+        routeFailoverTask?.cancel()
+        routeFailoverTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        connected = false
+        activeTransport = .offline
+        closeUDP()
+    }
+
+    private func friendlyConnectError(_ error: Error) -> String {
+        let ns = error as NSError
+        if currentRouteKind == .ponte {
+            if ns.domain == NSURLErrorDomain && (ns.code == NSURLErrorCannotFindHost || ns.code == NSURLErrorDNSLookupFailed) {
+                return "无法解析 \(activeHost)：请确认 iPhone 已开启 Surge（且与 Mac 登录同一 Apple ID / Ponte 网格）"
+            }
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut {
+                return "连接 \(activeHost):\(activePort) 超时：请检查 Surge Ponte 通道状态，或插入 USB-C 线直连"
+            }
+        }
+        return "\(activeHost):\(activePort) 连接失败（\(ns.localizedDescription)）"
+    }
+
+    private func scheduleReconnect(fastFailover: Bool = false) {
+        guard !isManuallyDisconnected else { return }
+        reconnectTask?.cancel()
+        let delayMs = fastFailover ? 300 : 1000
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled else { return }
+            self.evaluatePreferredRoute(forceReconnect: true)
+        }
+    }
+
+    private func receiveLoop(for task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.wsTask === task else { return }
+                switch result {
+                case .success(let message):
+                    if !self.connected {
+                        self.connected = true
+                        self.lastError = nil
+                        self.routeFailoverTask?.cancel()
+                        self.routeFailoverTask = nil
+                        self.routeCooldownUntil.removeValue(forKey: self.activeRouteKey)
+                        self.refreshPublishedTransport()
+                    }
+                    if case .string(let text) = message, let data = text.data(using: .utf8) {
+                        self.handleIncoming(data)
+                    }
+                    self.receiveLoop(for: task)
+                case .failure(let err):
+                    let failedKey = self.activeRouteKey
+                    self.connected = false
+                    self.activeTransport = .offline
+                    self.routeFailoverTask?.cancel()
+                    self.routeFailoverTask = nil
+                    self.lastError = self.friendlyConnectError(err)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if !failedKey.isEmpty {
+                        self.routeCooldownUntil[failedKey] = now + self.routeCooldownSec
+                    }
+                    self.closeUDP()
+                    let hasBackupReady = self.rankedRoutes().contains {
+                        $0.key != failedKey && (self.routeCooldownUntil[$0.key] ?? 0) <= now
+                    }
+                    self.scheduleReconnect(fastFailover: hasBackupReady)
+                }
+            }
+        }
+    }
+
+    private func handleIncoming(_ data: Data) {
+        guard let env = try? JSONDecoder().decode(WSEnvelope.self, from: data) else { return }
+        switch env.type {
+        case "state":
+            if let s = env.state {
+                // Always accept the first authoritative snapshot on a new WebSocket connection
+                // (crucial when the Mac app restarts and resets revision back to 1!).
+                if !hasReceivedStateOnCurrentSocket || s.revision >= state.revision || s.revision <= 2 || state.sources.isEmpty {
+                    hasReceivedStateOnCurrentSocket = true
+                    state = s
+                    enrichActiveProfileFromState(s)
+                    // Auto-release 5900 keepalive as soon as lid opens, external display connects, or Mac locks
+                    // (skip stale pre-unlock WS snapshots during the first 3.5s after attaching).
+                    if clamshellKeepalive != nil
+                        && (ProcessInfo.processInfo.systemUptime - clamshellKeepaliveAttachedAt) > 3.5
+                        && (s.clamshellClosed == false || s.screenLocked == true) {
+                        releaseClamshellKeepalive()
+                    }
+                }
+            }
+        case "interaction":
+            if let info = env.interaction {
+                interaction = info
+            }
+        case "error":
+            if let err = env.error, !err.isEmpty {
+                showToast(err)
+                Haptics.shared.error()
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Ultra-Low-Latency Raw UDP Pointer Channel (17-byte binary datagrams)
+
+    private func setupUDP() {
+        closeUDP()
+        let udpHost = activeHost.isEmpty ? host : activeHost
+        guard !udpHost.isEmpty, let port = NWEndpoint.Port(rawValue: UInt16(udpPort)) else { return }
+        udpProbeGeneration &+= 1
+        let gen = udpProbeGeneration
+        let digest = tokenDigest8
+
+        var ping = Data(capacity: 17)
+        ping.append(digest)
+        ping.append(0) // opcode 0 = authenticated UDP PING
+        var nonce = UInt64.random(in: 1...UInt64.max).bigEndian
+        withUnsafeBytes(of: &nonce) { ping.append(contentsOf: $0) }
+        udpExpectedPong = ping
+
+        let params = NWParameters.udp
+        params.serviceClass = .interactiveVoice // Highest Wi-Fi WMM AC_VO priority, minimal jitter!
+        let conn = NWConnection(host: NWEndpoint.Host(udpHost), port: port, using: params)
+
+        conn.viabilityUpdateHandler = { [weak self] isViable in
+            Task { @MainActor [weak self] in
+                guard let self, self.udpProbeGeneration == gen else { return }
+                if !isViable {
+                    self.udpActive = false
+                    self.refreshPublishedTransport()
+                } else if !self.udpActive {
+                    conn.send(content: ping, completion: .idempotent)
+                }
+            }
+        }
+
+        conn.stateUpdateHandler = { [weak self] newState in
+            Task { @MainActor [weak self] in
+                guard let self, self.udpProbeGeneration == gen else { return }
+                switch newState {
+                case .ready:
+                    // Verify real end-to-end UDP reachability (PING -> PONG) before activating UDP fast-lane!
+                    // While unverified (or if firewall/VPN drops UDP), pointer moves cleanly use WebSocket TCP.
+                    self.listenUDPPong(conn: conn, gen: gen, expected: ping)
+                    conn.send(content: ping, completion: .idempotent)
+                    self.udpQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.udpProbeGeneration == gen, !self.udpActive else { return }
+                            conn.send(content: ping, completion: .idempotent)
+                        }
+                    }
+                case .failed, .cancelled:
+                    self.udpActive = false
+                    self.refreshPublishedTransport()
+                default:
+                    break
+                }
+            }
+        }
+        udpConn = conn
+        conn.start(queue: udpQueue)
+    }
+
+    private func listenUDPPong(conn: NWConnection, gen: UInt64, expected: Data) {
+        conn.receiveMessage { [weak self] content, _, _, error in
+            Task { @MainActor [weak self] in
+                guard let self, self.udpProbeGeneration == gen else { return }
+                if let content, content.count == 17, content == expected {
+                    self.udpActive = true
+                    self.refreshPublishedTransport()
+                }
+                if error != nil {
+                    self.udpActive = false
+                    self.refreshPublishedTransport()
+                    return
+                }
+                self.listenUDPPong(conn: conn, gen: gen, expected: expected)
+            }
+        }
+    }
+
+    private func closeUDP() {
+        udpProbeGeneration &+= 1
+        udpExpectedPong = Data()
+        udpConn?.cancel()
+        udpConn = nil
+        udpActive = false
+    }
+
+    private func sendUDP(opcode: UInt8, v1: Float, v2: Float) -> Bool {
+        var packet = Data(capacity: 17)
+        packet.append(tokenDigest8)
+        packet.append(opcode)
+        var b1 = v1.bitPattern.bigEndian
+        var b2 = v2.bitPattern.bigEndian
+        withUnsafeBytes(of: &b1) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &b2) { packet.append(contentsOf: $0) }
+
+        // Priority 1: Native USB wire fast-lane (<0.5ms, TCP_NODELAY, zero Wi-Fi jitter!)
+        if currentRouteKind == .usb && usbBridge.sendPointerPacket(packet) {
+            return true
+        }
+        // Priority 2: Apple AWDL Peer-to-Peer UDP fast-lane (works across isolated hotel Wi-Fi!)
+        if currentRouteKind == .p2p && p2pBridge.sendUDP(packet) {
+            return true
+        }
+        // Priority 3: Direct LAN UDP 120Hz channel
+        guard preferUDP, udpActive, let conn = udpConn else { return false }
+        conn.send(content: packet, completion: .idempotent)
+        return true
+    }
+
+    func sendPointerMove(dx: Double, dy: Double) {
+        if sendUDP(opcode: 1, v1: Float(dx), v2: Float(dy)) { return }
+        let rx = (dx * 10).rounded() / 10
+        let ry = (dy * 10).rounded() / 10
+        wsTask?.send(.string("{\"m\":[\(rx),\(ry)]}")) { _ in }
+    }
+
+    func sendPointerScroll(dx: Double, dy: Double) {
+        if sendUDP(opcode: 2, v1: Float(dx), v2: Float(dy)) { return }
+        let rx = (dx * 10).rounded() / 10
+        let ry = (dy * 10).rounded() / 10
+        wsTask?.send(.string("{\"s\":[\(rx),\(ry)]}")) { _ in }
+    }
+
+    func sendPointerScrollEnd() {
+        _ = sendUDP(opcode: 5, v1: 0, v2: 0)
+    }
+
+    func sendPointerDragStart() {
+        if sendUDP(opcode: 6, v1: 0, v2: 0) { return }
+        sendCommand(RemoteCommand(kind: "pointer-drag-start"))
+    }
+
+    func sendPointerDragEnd() {
+        if sendUDP(opcode: 7, v1: 0, v2: 0) { return }
+        sendCommand(RemoteCommand(kind: "pointer-drag-end"))
+    }
+
+    func sendVolumeScrub(_ volume: Int) {
+        let clamped = max(0, min(100, volume))
+        if sendUDP(opcode: 8, v1: Float(clamped), v2: 0) { return }
+        // Over WebSocket / Surge Ponte (no UDP): ALWAYS use fast `volume-scrub` (bypasses navMu!)
+        // and coalesce rapid 1% steps into <=22Hz updates with trailing-edge flush so volume stops
+        // INSTANTLY the moment fingers lift!
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastWSVolumeSendTime >= 0.045 {
+            lastWSVolumeSendTime = now
+            pendingWSVolume = nil
+            volumeFlushTask?.cancel()
+            volumeFlushTask = nil
+            sendCommand(RemoteCommand(kind: "volume-scrub", dx: Double(clamped)))
+        } else {
+            pendingWSVolume = clamped
+            if volumeFlushTask == nil {
+                volumeFlushTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(45))
+                    guard let self, !Task.isCancelled else { return }
+                    self.volumeFlushTask = nil
+                    if let target = self.pendingWSVolume {
+                        self.pendingWSVolume = nil
+                        self.lastWSVolumeSendTime = ProcessInfo.processInfo.systemUptime
+                        self.sendCommand(RemoteCommand(kind: "volume-scrub", dx: Double(target)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// mode: 0 = preview, 1 = commit, 2 = cancel
+    func sendSeekScrub(delta: Double, mode: Int) {
+        if sendUDP(opcode: 9, v1: Float(delta), v2: Float(mode)) { return }
+        sendCommand(RemoteCommand(kind: "seek-scrub", dx: delta, dy: Double(mode)))
+    }
+
+    /// Real-time 3-finger macOS DockSwipe (Spaces & Mission Control).
+    /// axis: 1 = horizontal (Space left/right), 2 = vertical (Mission Control / App Exposé)
+    /// phase: 1 = began, 2 = changed, 4 = ended, 8 = cancelled
+    func sendDockSwipe(offset: Double, axis: Int, phase: Int) {
+        let packed = Float(axis * 10 + phase)
+        if sendUDP(opcode: 10, v1: Float(offset), v2: packed) { return }
+        sendCommand(RemoteCommand(kind: "dock-swipe", dx: offset, dy: Double(axis * 10 + phase)))
+    }
+
+    /// One-shot animated macOS Space / Mission Control swipe ("left" | "right" | "up" | "down").
+    func sendDockSwipeAction(_ dir: String) {
+        sendCommand(RemoteCommand(kind: "dock-swipe", value: dir))
+    }
+
+    /// Real-time 2-finger macOS Pinch-to-Zoom (Quartz Magnify gesture).
+    /// phase: 1 = began, 2 = changed, 4 = ended, 8 = cancelled
+    func sendPinchZoom(delta: Double, phase: Int) {
+        if sendUDP(opcode: 11, v1: Float(delta), v2: Float(phase)) { return }
+        sendCommand(RemoteCommand(kind: "pinch-zoom", dx: delta, dy: Double(phase)))
+    }
+
+    func sendPointerClick(_ button: String) {
+        let code: Float = button == "right" ? 1 : (button == "double" ? 2 : 0)
+        if sendUDP(opcode: 3, v1: code, v2: 0) { return }
+        sendCommand(RemoteCommand(kind: "pointer-click", value: button))
+    }
+
+    /// Direct absolute Mac Quartz coordinate action for Screen Sharing direct-touch & Mac Catalyst mouse mode.
+    /// action: "move" | "left" | "right" | "double" | "drag-start" | "drag-end"
+    func sendPointerAbs(x: Double, y: Double, action: String) {
+        sendCommand(RemoteCommand(kind: "pointer-abs", value: action, dx: x, dy: y))
+    }
+
+    /// Ultra-low-latency 120Hz UDP absolute cursor hover (falls back to WebSocket on Surge Ponte).
+    func sendPointerAbsHover(x: Double, y: Double) {
+        if sendUDP(opcode: 12, v1: Float(x), v2: Float(y)) { return }
+        sendCommand(RemoteCommand(kind: "pointer-abs", value: "move", dx: x, dy: y))
+    }
+
+    func sendPointerCenter() {
+        if sendUDP(opcode: 4, v1: 0, v2: 0) { return }
+        sendCommand(RemoteCommand(kind: "pointer-start"))
+    }
+
+    /// Warps the Mac cursor immediately to the center of the other online display (TV <-> Mac Built-in),
+    /// or centers it on single-display setups.
+    func sendPointerWarpDisplay() {
+        sendCommand(RemoteCommand(kind: "pointer-warp-display"))
+    }
+
+    /// Streams Unicode text (English, Chinese, Emoji, URLs) to whichever macOS app currently has focus.
+    func sendTypeText(_ text: String, submit: Bool = false, directKeys: Bool = false) {
+        sendCommand(RemoteCommand(
+            kind: directKeys ? "type-keys" : "type-text",
+            value: text,
+            submit: submit ? true : nil
+        ))
+    }
+
+    /// Sends any Mac key or modifier shortcut (e.g. "backspace", "return", "cmd+space", "ctrl+left").
+    func sendKey(_ combo: String) {
+        sendCommand(RemoteCommand(kind: "key", value: combo))
+    }
+
+    /// Updates Mac-side pointer jitter smoothing mode ("auto" | "off" | "on").
+    func setPointerSmoothMode(_ mode: String) {
+        let normalized: String
+        switch mode.lowercased() {
+        case "off", "on": normalized = mode.lowercased()
+        default: normalized = "auto"
+        }
+        state.pointerSmooth = normalized
+        sendCommand(RemoteCommand(kind: "pointer-smooth", value: normalized))
+    }
+
+    func sendCommand(_ command: RemoteCommand) {
+        if command.kind == "quit" || command.kind == "sleep" || command.kind == "lock"
+            || command.kind == "lock-screen" || command.kind == "display-sleep"
+            || (command.kind == "keep-awake" && command.value == "false") {
+            releaseClamshellKeepalive()
+        }
+        struct Payload: Encodable {
+            var type = "command"
+            var command: RemoteCommand
+        }
+        guard let data = try? JSONEncoder().encode(Payload(command: command)),
+              let text = String(data: data, encoding: .utf8) else { return }
+
+        if let ws = wsTask, connected {
+            ws.send(.string(text)) { [weak self] err in
+                if err != nil {
+                    Task { @MainActor [weak self] in
+                        await self?.sendCommandHTTP(command)
+                    }
+                }
+            }
+        } else {
+            Task { await sendCommandHTTP(command) }
+        }
+    }
+
+    private func sendCommandHTTP(_ command: RemoteCommand) async {
+        let h = activeHost.isEmpty ? host : activeHost
+        let p = activePort > 0 ? activePort : tcpPort
+        guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/command") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(command)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "操作失败"
+                showToast(msg)
+                Haptics.shared.error()
+                return
+            }
+            if let updated = try? JSONDecoder().decode(TVState.self, from: data), !updated.sources.isEmpty {
+                state = updated
+            }
+        } catch {
+            showToast("无法连接电视")
+        }
+    }
+
+    /// Queries Mac's real-time lock screen & clamshell state via `/api/debug`.
+    func fetchMacWakeStatus() async -> MacWakeStatus {
+        let h = activeHost.isEmpty ? host : activeHost
+        let p = activePort > 0 ? activePort : tcpPort
+        guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/debug") else {
+            return MacWakeStatus(screenLocked: nil, clamshellClosed: nil)
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.5
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                return MacWakeStatus(screenLocked: nil, clamshellClosed: nil)
+            }
+            struct DebugResp: Decodable {
+                var screenLocked: Bool?
+                var clamshellClosed: Bool?
+            }
+            let decoded = try JSONDecoder().decode(DebugResp.self, from: data)
+            return MacWakeStatus(screenLocked: decoded.screenLocked, clamshellClosed: decoded.clamshellClosed)
+        } catch {
+            return MacWakeStatus(screenLocked: nil, clamshellClosed: nil)
+        }
+    }
+
+    /// Queries Mac's real-time lock screen state via CGSessionCopyCurrentDictionary.
+    /// Returns true if locked, false if already unlocked, nil if unreachable.
+    func fetchScreenLocked() async -> Bool? {
+        await fetchMacWakeStatus().screenLocked
+    }
+
+    func fetchMeta(url rawURL: String) async throws -> SiteMeta {
+        let h = activeHost.isEmpty ? host : activeHost
+        let p = activePort > 0 ? activePort : tcpPort
+        guard let url = URL(string: "http://\(h):\(p)/api/meta") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(["url": rawURL])
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            let msg = String(data: data, encoding: .utf8) ?? "识别失败"
+            throw NSError(domain: "LivingRoom", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return try JSONDecoder().decode(SiteMeta.self, from: data)
+    }
+
+    // MARK: - Bonjour Zero-Config LAN Discovery
+
+    func startBonjourDiscovery() {
+        bonjourBrowser?.cancel()
+        let browser = NWBrowser(for: .bonjour(type: "_livingroom._tcp", domain: nil), using: .tcp)
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            let found: [DiscoveredMac] = results.compactMap { res in
+                if case let .service(name, _, _, _) = res.endpoint {
+                    return DiscoveredMac(name: name, endpoint: res.endpoint)
+                }
+                return nil
+            }
+            Task { @MainActor [weak self] in
+                self?.discovered = found
+            }
+        }
+        bonjourBrowser = browser
+        browser.start(queue: .main)
+    }
+
+    private func enrichActiveProfileFromState(_ s: TVState) {
+        guard let idx = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+        var changed = false
+        if let hn = s.hostName?.trimmingCharacters(in: .whitespacesAndNewlines), !hn.isEmpty {
+            let cur = profiles[idx].name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let defaultHostName = Self.defaultProfileName(for: profiles[idx].host)
+            if cur.isEmpty || cur == "我的 Mac" || cur == profiles[idx].host || cur == defaultHostName {
+                if cur != hn {
+                    profiles[idx].name = hn
+                    changed = true
+                }
+            }
+        }
+        if let u = s.macUsername?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+            if profiles[idx].username.isEmpty {
+                profiles[idx].username = u
+                changed = true
+            }
+        }
+        if changed {
+            persistProfiles()
+        }
+    }
+
+    func resolveDiscovered(_ mac: DiscoveredMac, completion: @escaping @MainActor (String, Int) -> Void) {
+        let probe = NWConnection(to: mac.endpoint, using: .tcp)
+        probe.stateUpdateHandler = { st in
+            if case .ready = st, let remote = probe.currentPath?.remoteEndpoint,
+               case let .hostPort(h, p) = remote {
+                let ipStr = "\(h)".components(separatedBy: "%").first ?? "\(h)"
+                let portInt = Int(p.rawValue)
+                probe.cancel()
+                Task { @MainActor in
+                    completion(ipStr, portInt)
+                }
+            } else if case .failed = st {
+                probe.cancel()
+            }
+        }
+        probe.start(queue: .main)
+    }
+
+    func selectDiscovered(_ mac: DiscoveredMac) {
+        resolveDiscovered(mac) { [weak self] ipStr, portInt in
+            guard let self else { return }
+            self.host = ipStr
+            self.tcpPort = portInt
+            if !self.token.isEmpty {
+                self.connect()
+            }
+            Haptics.shared.success()
+        }
+    }
+}

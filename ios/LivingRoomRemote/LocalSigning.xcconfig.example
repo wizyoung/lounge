@@ -1,0 +1,6 @@
+// Copy this file to LocalSigning.xcconfig (gitignored) and fill in your Apple Developer Team ID
+// and unique reverse-DNS Bundle Identifier before building for a physical iPhone.
+
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER = com.yourname.lounge.remote
+PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*] = com.yourname.lounge.remote.mac
