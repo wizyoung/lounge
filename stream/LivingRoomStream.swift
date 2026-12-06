@@ -216,7 +216,9 @@ private final class VirtualDisplayController {
         let did = getUInt(vdisp, sel_registerName("displayID"))
         guard did != 0 else { return nil }
 
-        // Wait briefly for WindowServer to bring the virtual display online, then select the exact 2x HiDPI mode
+        // Wait for WindowServer to bring the virtual display online, then deterministically lock the 2x HiDPI mode!
+        // Without waiting for CGDisplayCopyAllDisplayModes to populate HiDPI modes, macOS intermittently boots
+        // virtual displays at 1x native pixel resolution (e.g. 1440x2704 @ 1x instead of 720x1352 @ 2x).
         for _ in 0..<25 {
             let b = CGDisplayBounds(did)
             if b.width >= 300 && b.height >= 300 {
@@ -227,17 +229,67 @@ private final class VirtualDisplayController {
 
         if hiDPI {
             let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-            if let allModes = CGDisplayCopyAllDisplayModes(did, opts) as? [CGDisplayMode] {
-                if let exactHiDPI = allModes.first(where: {
-                    $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth == Int(logicalW * 2) && $0.isUsableForDesktopGUI()
-                }) ?? allModes.first(where: {
-                    $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth >= Int(logicalW * 2)
-                }) {
+            for _ in 0..<25 {
+                let curBounds = CGDisplayBounds(did)
+                if let curMode = CGDisplayCopyDisplayMode(did),
+                   curMode.width == Int(logicalW),
+                   curMode.height == Int(logicalH),
+                   curMode.pixelWidth >= Int(logicalW * 2),
+                   Int(curBounds.width.rounded()) == Int(logicalW) {
+                    break
+                }
+                if let allModes = CGDisplayCopyAllDisplayModes(did, opts) as? [CGDisplayMode],
+                   let exactHiDPI = allModes.first(where: {
+                       $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth == Int(logicalW * 2) && $0.isUsableForDesktopGUI()
+                   }) ?? allModes.first(where: {
+                       $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth >= Int(logicalW * 2)
+                   }) {
                     var cfg: CGDisplayConfigRef?
                     if CGBeginDisplayConfiguration(&cfg) == .success {
                         _ = CGConfigureDisplayWithDisplayMode(cfg, did, exactHiDPI, nil)
                         _ = CGCompleteDisplayConfiguration(cfg, .forSession)
-                        Thread.sleep(forTimeInterval: 0.12)
+                    }
+                    Thread.sleep(forTimeInterval: 0.12)
+                    let verifyBounds = CGDisplayBounds(did)
+                    if Int(verifyBounds.width.rounded()) == Int(logicalW) && Int(verifyBounds.height.rounded()) == Int(logicalH) {
+                        break
+                    }
+                } else {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+        }
+
+        // Place the virtual display cleanly adjacent to the rightmost physical display's right edge so ZERO
+        // physical monitors overhang above or below it (prevents macOS ScreenCaptureKit's multi-monitor wedge
+        // blackout/cropping bug where an overhanging external monitor cuts a black rectangle into the virtual display).
+        var onlineIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+        var onlineCount: UInt32 = 0
+        if CGGetOnlineDisplayList(16, &onlineIDs, &onlineCount) == .success {
+            var rightmostBounds: CGRect? = nil
+            for i in 0..<Int(onlineCount) {
+                let otherID = onlineIDs[i]
+                if otherID == did { continue }
+                let ob = CGDisplayBounds(otherID)
+                guard ob.width > 10 && ob.height > 10 else { continue }
+                if let existing = rightmostBounds {
+                    if ob.maxX > existing.maxX {
+                        rightmostBounds = ob
+                    }
+                } else {
+                    rightmostBounds = ob
+                }
+            }
+            if let anchor = rightmostBounds {
+                let targetX = Int32(anchor.maxX.rounded())
+                let targetY = Int32(anchor.origin.y.rounded())
+                let curB = CGDisplayBounds(did)
+                if abs(curB.origin.x - CGFloat(targetX)) > 2 || abs(curB.origin.y - CGFloat(targetY)) > 2 {
+                    var posCfg: CGDisplayConfigRef?
+                    if CGBeginDisplayConfiguration(&posCfg) == .success {
+                        _ = CGConfigureDisplayOrigin(posCfg, did, targetX, targetY)
+                        _ = CGCompleteDisplayConfiguration(posCfg, .forSession)
+                        Thread.sleep(forTimeInterval: 0.18)
                     }
                 }
             }

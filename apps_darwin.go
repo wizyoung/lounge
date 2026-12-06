@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/base64"
 	"errors"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -336,6 +337,73 @@ func readAXWindowFrame(axWin uintptr) (mygo.Rectangle, bool) {
 	}, true
 }
 
+func isRealStandardAXWindow(axWin uintptr) bool {
+	if axWin == 0 {
+		return false
+	}
+	role := readAXStringAttr(axWin, "AXRole")
+	if role != "AXWindow" {
+		// Excludes Finder's AXScrollArea desktop pseudo-window!
+		return false
+	}
+	subrole := readAXStringAttr(axWin, "AXSubrole")
+	if subrole == "AXDesktopWindow" || subrole == "AXSystemDialog" || subrole == "AXUnknown" {
+		return false
+	}
+	if frame, ok := readAXWindowFrame(axWin); !ok || frame.Width < 180 || frame.Height < 120 {
+		return false
+	}
+	return true
+}
+
+// withBestStandardAXWindow finds the app's best real AXWindow (skipping Finder's AXScrollArea Desktop)
+// and invokes fn while safely holding the underlying CF reference alive.
+func withBestStandardAXWindow(axApp uintptr, fn func(win uintptr)) bool {
+	if axApp == 0 || !loadAXBridge() {
+		return false
+	}
+	attrFocused := makeCFStr("AXFocusedWindow")
+	attrWins := makeCFStr("AXWindows")
+	defer axBridge.cfRelease(attrFocused)
+	defer axBridge.cfRelease(attrWins)
+
+	var focused uintptr
+	if axBridge.axCopyAttr(axApp, attrFocused, &focused) == 0 && focused != 0 {
+		if isRealStandardAXWindow(focused) {
+			fn(focused)
+			axBridge.cfRelease(focused)
+			return true
+		}
+		axBridge.cfRelease(focused)
+	}
+
+	var arr uintptr
+	if axBridge.axCopyAttr(axApp, attrWins, &arr) == 0 && arr != 0 {
+		defer axBridge.cfRelease(arr)
+		n := axBridge.cfArrCount(arr)
+		// First pass: prefer explicit AXStandardWindow
+		var fallback uintptr
+		for i := int64(0); i < n && i < 32; i++ {
+			w := axBridge.cfArrAt(arr, i)
+			if !isRealStandardAXWindow(w) {
+				continue
+			}
+			if readAXStringAttr(w, "AXSubrole") == "AXStandardWindow" {
+				fn(w)
+				return true
+			}
+			if fallback == 0 {
+				fallback = w
+			}
+		}
+		if fallback != 0 {
+			fn(fallback)
+			return true
+		}
+	}
+	return false
+}
+
 func setAXWindowExactFrame(axWin uintptr, r mygo.Rectangle) {
 	if axWin == 0 || r.Width < 100 || r.Height < 100 || !loadAXBridge() {
 		return
@@ -344,32 +412,42 @@ func setAXWindowExactFrame(axWin uintptr, r mygo.Rectangle) {
 		kAXValueCGPointType int32 = 1
 		kAXValueCGSizeType  int32 = 2
 	)
-	pt := cursorPoint{X: float64(r.X), Y: float64(r.Y)}
-	sz := cgSize{W: float64(r.Width), H: float64(r.Height)}
 	attrPos := makeCFStr("AXPosition")
 	attrSize := makeCFStr("AXSize")
 	defer axBridge.cfRelease(attrPos)
 	defer axBridge.cfRelease(attrSize)
 
-	valPos1 := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt))
-	valSize := axBridge.axValueCreate(kAXValueCGSizeType, unsafe.Pointer(&sz))
-	valPos2 := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt))
-	if valPos1 != 0 {
-		defer axBridge.cfRelease(valPos1)
+	applySize := func(w, h int) {
+		sz := cgSize{W: float64(w), H: float64(h)}
+		if v := axBridge.axValueCreate(kAXValueCGSizeType, unsafe.Pointer(&sz)); v != 0 {
+			_ = axBridge.axSetAttr(axWin, attrSize, v)
+			axBridge.cfRelease(v)
+		}
 	}
-	if valSize != 0 {
-		defer axBridge.cfRelease(valSize)
+	applyPos := func(x, y int) {
+		pt := cursorPoint{X: float64(x), Y: float64(y)}
+		if v := axBridge.axValueCreate(kAXValueCGPointType, unsafe.Pointer(&pt)); v != 0 {
+			_ = axBridge.axSetAttr(axWin, attrPos, v)
+			axBridge.cfRelease(v)
+		}
 	}
-	if valPos2 != 0 {
-		defer axBridge.cfRelease(valPos2)
+
+	// Pre-shrink slightly if crossing back across displays so macOS separate-Spaces won't clamp the hop
+	if cur, ok := readAXWindowFrame(axWin); ok && (absInt(cur.X-r.X) > 250 || absInt(cur.Y-r.Y) > 250) {
+		applySize(min(cur.Width, min(r.Width, 640)), min(cur.Height, min(r.Height, 600)))
+		for hop := 0; hop < 3; hop++ {
+			applyPos(r.X, r.Y)
+			time.Sleep(85 * time.Millisecond)
+			if actual, ok := readAXWindowFrame(axWin); ok && absInt(actual.X-r.X) <= 32 && absInt(actual.Y-r.Y) <= 40 {
+				break
+			}
+		}
 	}
-	if valPos1 == 0 || valSize == 0 || valPos2 == 0 {
-		return
-	}
-	_ = axBridge.axSetAttr(axWin, attrPos, valPos1)
-	_ = axBridge.axSetAttr(axWin, attrSize, valSize)
-	_ = axBridge.axSetAttr(axWin, attrPos, valPos2)
-	// Verify & re-enforce once after Chromium/Electron finishes display-change layout
+
+	applySize(r.Width, r.Height)
+	time.Sleep(45 * time.Millisecond)
+	applyPos(r.X, r.Y)
+	// Verify & re-enforce after Chromium/Finder finishes display-change layout
 	for attempt := 0; attempt < 2; attempt++ {
 		time.Sleep(65 * time.Millisecond)
 		if actual, ok := readAXWindowFrame(axWin); ok {
@@ -377,9 +455,9 @@ func setAXWindowExactFrame(axWin uintptr, r mygo.Rectangle) {
 				return
 			}
 		}
-		_ = axBridge.axSetAttr(axWin, attrPos, valPos1)
-		_ = axBridge.axSetAttr(axWin, attrSize, valSize)
-		_ = axBridge.axSetAttr(axWin, attrPos, valPos2)
+		applySize(r.Width, r.Height)
+		time.Sleep(40 * time.Millisecond)
+		applyPos(r.X, r.Y)
 	}
 }
 
@@ -416,31 +494,15 @@ func restoreMovedVirtualWindows() {
 	if !loadAXBridge() || !pointerPermissionFast() {
 		return
 	}
-	attrFocused := makeCFStr("AXFocusedWindow")
-	attrWins := makeCFStr("AXWindows")
-	defer axBridge.cfRelease(attrFocused)
-	defer axBridge.cfRelease(attrWins)
 
 	for pid, frame := range snapshot {
 		axApp := axBridge.axCreateApp(pid)
 		if axApp == 0 {
 			continue
 		}
-		var winRef uintptr
-		if axBridge.axCopyAttr(axApp, attrFocused, &winRef) == 0 && winRef != 0 {
-			setAXWindowExactFrame(winRef, frame)
-			axBridge.cfRelease(winRef)
-		} else {
-			var arr uintptr
-			if axBridge.axCopyAttr(axApp, attrWins, &arr) == 0 && arr != 0 {
-				if axBridge.cfArrCount(arr) > 0 {
-					if first := axBridge.cfArrAt(arr, 0); first != 0 {
-						setAXWindowExactFrame(first, frame)
-					}
-				}
-				axBridge.cfRelease(arr)
-			}
-		}
+		withBestStandardAXWindow(axApp, func(win uintptr) {
+			setAXWindowExactFrame(win, frame)
+		})
 		axBridge.cfRelease(axApp)
 	}
 }
@@ -480,50 +542,46 @@ func moveAppMainWindowToDisplay(pid int32, bundleID string, targetDisplayID uint
 	}
 	defer axBridge.cfRelease(axApp)
 
-	attrFocused := makeCFStr("AXFocusedWindow")
-	attrWins := makeCFStr("AXWindows")
 	attrMain := makeCFStr("AXMain")
 	attrFront := makeCFStr("AXFrontmost")
 	actRaise := makeCFStr("AXRaise")
-	defer axBridge.cfRelease(attrFocused)
-	defer axBridge.cfRelease(attrWins)
 	defer axBridge.cfRelease(attrMain)
 	defer axBridge.cfRelease(attrFront)
 	defer axBridge.cfRelease(actRaise)
 
 	isCompactTarget := targetArea.Width <= 960 || targetArea.Height > targetArea.Width
-	var winRef uintptr
-	if axBridge.axCopyAttr(axApp, attrFocused, &winRef) != 0 || winRef == 0 {
-		var arr uintptr
-		if axBridge.axCopyAttr(axApp, attrWins, &arr) == 0 && arr != 0 {
-			if axBridge.cfArrCount(arr) > 0 {
-				first := axBridge.cfArrAt(arr, 0)
-				if first != 0 {
-					if isCompactTarget {
-						rememberVirtualWindowFrame(pid, first)
-					}
-					// Move directly while arr owns the ref
-					moveAXWindowToFitDisplay(first, targetArea)
-					axBridge.axSetAttr(first, attrMain, axBridge.cfBoolTrue)
-					axBridge.axPerform(first, actRaise)
-					axBridge.axSetAttr(axApp, attrFront, axBridge.cfBoolTrue)
-				}
-			}
-			axBridge.cfRelease(arr)
+	moveOne := func(win uintptr) {
+		if isCompactTarget {
+			rememberVirtualWindowFrame(pid, win)
+		}
+		moveAXWindowToFitDisplay(win, targetArea)
+		axBridge.axSetAttr(win, attrMain, axBridge.cfBoolTrue)
+		axBridge.axPerform(win, actRaise)
+		axBridge.axSetAttr(axApp, attrFront, axBridge.cfBoolTrue)
+	}
+
+	// Give freshly activated apps a brief settle window so AXWindows reflects standard windows cleanly
+	for attempt := 0; attempt < 4; attempt++ {
+		if withBestStandardAXWindow(axApp, moveOne) {
 			return nil
 		}
-		return errors.New("该应用当前没有可移动的窗口")
+		time.Sleep(55 * time.Millisecond)
 	}
-	defer axBridge.cfRelease(winRef)
 
-	if isCompactTarget {
-		rememberVirtualWindowFrame(pid, winRef)
+	// Finder special case: if user has NO open Finder window (only Desktop AXScrollArea), open Home folder
+	// via LaunchServices (`open $HOME` — instant, zero Automation TCC prompt) and move that new window cleanly!
+	if strings.EqualFold(strings.TrimSpace(bundleID), "com.apple.finder") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			_ = exec.Command("/usr/bin/open", home).Run()
+			for attempt := 0; attempt < 10; attempt++ {
+				time.Sleep(60 * time.Millisecond)
+				if withBestStandardAXWindow(axApp, moveOne) {
+					return nil
+				}
+			}
+		}
 	}
-	moveAXWindowToFitDisplay(winRef, targetArea)
-	axBridge.axSetAttr(winRef, attrMain, axBridge.cfBoolTrue)
-	axBridge.axPerform(winRef, actRaise)
-	axBridge.axSetAttr(axApp, attrFront, axBridge.cfBoolTrue)
-	return nil
+	return errors.New("该应用当前没有可移动的窗口")
 }
 
 // moveAXWindowToFitDisplay fits windows cleanly inside narrow/portrait virtual displays
@@ -588,31 +646,69 @@ func moveAXWindowToFitDisplay(axWin uintptr, targetArea mygo.Rectangle) bool {
 	pt := cursorPoint{X: float64(targetRect.X), Y: float64(targetRect.Y)}
 	sz := cgSize{W: float64(targetRect.Width), H: float64(targetRect.Height)}
 
-	// Step 1: Pre-shrink width/height BEFORE crossing display boundaries so Chrome doesn't overflow right edge
-	if cur, ok := readAXWindowFrame(axWin); ok && (cur.Width > targetRect.Width || cur.Height > targetRect.Height) {
-		applySize(cgSize{
-			W: float64(min(cur.Width, targetRect.Width)),
-			H: float64(min(cur.Height, targetRect.Height)),
-		})
+	insideTargetDisplay := func(r mygo.Rectangle) bool {
+		return r.X >= targetArea.X-4 &&
+			r.Y >= targetArea.Y-16 &&
+			r.X < targetArea.X+targetArea.Width-40 &&
+			r.Y < targetArea.Y+targetArea.Height-40
 	}
-	// Step 2: Move to target display + set target size
+
+	// Step 1: If crossing from another display/Space, pre-shrink and execute multi-hop AXPosition landing!
+	// macOS "Displays have separate Spaces" clamps a single cross-display AXPosition call ~11-40pt inside the
+	// source display edge (leaving Finder/AppKit windows stuck straddling halfway). A 2-hop landing with a
+	// short WindowServer settle cleanly transfers Space ownership onto the target display!
+	cur, hasCur := readAXWindowFrame(axWin)
+	if !hasCur || !insideTargetDisplay(cur) {
+		if hasCur && (cur.Width > min(targetRect.Width, 620) || cur.Height > min(targetRect.Height, 580)) {
+			applySize(cgSize{
+				W: float64(min(cur.Width, min(targetRect.Width, 620))),
+				H: float64(min(cur.Height, min(targetRect.Height, 580))),
+			})
+			time.Sleep(35 * time.Millisecond)
+		}
+		for hop := 0; hop < 4; hop++ {
+			hopPt := pt
+			if hop == 0 {
+				// Push past the display seam on hop 0 so the window's majority enters the target Space
+				hopPt = cursorPoint{
+					X: float64(targetRect.X + min(60, targetArea.Width/8)),
+					Y: float64(targetRect.Y + min(60, targetArea.Height/8)),
+				}
+			}
+			applyPos(hopPt)
+			time.Sleep(95 * time.Millisecond)
+			if actual, ok := readAXWindowFrame(axWin); ok && insideTargetDisplay(actual) {
+				break
+			}
+		}
+	}
+
+	// Step 2: Now that the window belongs to the target display/Space, expand to full target size AND lock exact position
+	// AFTER resize (so Finder/Chrome never shifts left across the display seam when growing!).
 	applyPos(pt)
+	time.Sleep(35 * time.Millisecond)
 	applySize(sz)
+	time.Sleep(45 * time.Millisecond)
 	applyPos(pt)
 
-	// Step 3: Wait for Chromium/Electron NSWindowDidChangeScreenNotification and verify/re-enforce exact bounds
+	// Step 3: Wait for Chromium/Finder/Electron async screen-change settle and verify/re-enforce exact bounds
 	for attempt := 0; attempt < 3; attempt++ {
-		time.Sleep(55 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		if actual, ok := readAXWindowFrame(axWin); ok {
-			posOK := absInt(actual.X-targetRect.X) <= 8 && absInt(actual.Y-targetRect.Y) <= 12
-			sizeOK := actual.Width <= targetArea.Width && absInt(actual.Width-targetRect.Width) <= 16 && absInt(actual.Height-targetRect.Height) <= 24
+			posOK := actual.X >= targetArea.X-4 &&
+				actual.X+actual.Width <= targetArea.X+targetArea.Width+4 &&
+				absInt(actual.X-targetRect.X) <= 10 &&
+				absInt(actual.Y-targetRect.Y) <= 14
+			sizeOK := actual.Width <= targetArea.Width &&
+				absInt(actual.Width-targetRect.Width) <= 16 &&
+				absInt(actual.Height-targetRect.Height) <= 28
 			if posOK && sizeOK {
 				return true
 			}
 		}
 		applySize(sz)
+		time.Sleep(40 * time.Millisecond)
 		applyPos(pt)
-		applySize(sz)
 	}
 	return true
 }

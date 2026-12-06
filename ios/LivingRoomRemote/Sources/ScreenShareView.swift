@@ -66,9 +66,9 @@ private struct StreamLiveStatusPill: View {
             } else if longEdge >= 2200 {
                 resTag = "2K"
             } else if longEdge >= 1600 {
-                resTag = "1080p"
+                resTag = "HD"
             } else {
-                resTag = "720p"
+                resTag = "SD"
             }
             return stats.liveFPS > 0 ? "\(stats.liveFPS)fps · \(resTag)" : resTag
         case .connecting: return "连接中"
@@ -87,13 +87,13 @@ private struct StreamLiveStatusPill: View {
                     .fill(statusDotColor)
                     .frame(width: 6.5, height: 6.5)
                 Text(compactText)
-                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6.5)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .background(Color.white.opacity(showStreamStats ? 0.18 : 0.09), in: Capsule())
             .overlay(
                 Capsule().strokeBorder(
@@ -267,6 +267,16 @@ struct ScreenShareView: View {
         .onChange(of: stream.activeDisplayID) { _, newID in
             if newID > 0 {
                 client.setLockedPointerDisplay(newID)
+            }
+            if zoomScale > 1.01 {
+                resetZoomTick += 1
+                zoomScale = 1.0
+            }
+        }
+        .onChange(of: stream.virtualDisplayActive) { _, _ in
+            if zoomScale > 1.01 {
+                resetZoomTick += 1
+                zoomScale = 1.0
             }
         }
         .onChange(of: stream.status) { _, newStatus in
@@ -444,7 +454,7 @@ struct ScreenShareView: View {
             .allowsHitTesting(showStreamStats || client.selfLoopbackProtected)
 
             // Clean, non-intrusive 1-tap Reset Zoom capsule (ONLY when locally zoomed in)
-            if zoomScale > 1.08 {
+            if zoomScale > 1.05 {
                 VStack {
                     Spacer()
                     HStack {
@@ -512,16 +522,16 @@ struct ScreenShareView: View {
     // MARK: - Portrait Bezel Bars (Zero Overlap with Mac Menu Bar & Dock!)
 
     private var portraitTopBezelBar: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 5) {
             Button {
                 Haptics.shared.tap()
                 inlineKeyboardActive = false
                 dismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .background(Color.white.opacity(0.10), in: Circle())
             }
 
@@ -576,9 +586,9 @@ struct ScreenShareView: View {
                 }
             } label: {
                 Image(systemName: controlMode.icon)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(controlMode == .trackpad ? .black : .white)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .background(
                         controlMode == .trackpad ? Color.white : Color.white.opacity(0.10),
                         in: Circle()
@@ -599,9 +609,9 @@ struct ScreenShareView: View {
                 stream.setAudioEnabled(!stream.audioEnabled, muteMac: true)
             } label: {
                 Image(systemName: "headphones")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(stream.audioEnabled ? .black : .white)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .background(
                         stream.audioEnabled ? Color(hex: "#32d74b") : Color.white.opacity(0.10),
                         in: Circle()
@@ -609,10 +619,10 @@ struct ScreenShareView: View {
             }
             .accessibilityLabel(stream.audioEnabled ? "关闭投屏音频" : "开启投屏音频")
 
-            // More Actions Menu (Quality, Privacy, ROI Resampling, Sensitivity, Rotate, Hide)
+            // More Actions Menu (Quality, Dock Summon, Privacy, Sensitivity, Rotate, Hide)
             moreSettingsMenu
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Color(hex: "#080a10"))
         .overlay(alignment: .bottom) {
@@ -626,7 +636,7 @@ struct ScreenShareView: View {
             Button {
                 Haptics.shared.tap()
                 Task { await client.fetchRunningApps() }
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                withAnimation(.easeOut(duration: 0.16)) {
                     showRunningAppsTray.toggle()
                 }
             } label: {
@@ -900,18 +910,6 @@ struct ScreenShareView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 10)
                 } else {
-                    if stream.virtualDisplayActive {
-                        HStack(spacing: 4) {
-                            Image(systemName: "rectangle.portrait.and.arrow.right")
-                                .font(.system(size: 10, weight: .bold))
-                            Text("点应用拉到手机屏")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .foregroundStyle(Color(hex: "#64d2ff"))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Color(hex: "#64d2ff").opacity(0.14), in: Capsule())
-                    }
                     ForEach(client.runningApps) { app in
                         Button {
                             Haptics.shared.tap()
@@ -1056,25 +1054,16 @@ struct ScreenShareView: View {
                     Image(systemName: stream.virtualDisplayActive ? "iphone.gen3" : (activeStreamDisplay?.isBuiltIn == true ? "laptopcomputer" : "tv"))
                         .font(.system(size: 11, weight: .semibold))
                     Text(stream.virtualDisplayActive ? "虚拟屏" : activeStreamDisplayShortTitle)
-                        .font(.caption.weight(.semibold))
+                        .font(.caption2.weight(.semibold))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    if stream.virtualDisplayActive {
-                        Text("BETA")
-                            .font(.system(size: 8.5, weight: .heavy))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.white.opacity(0.92), in: Capsule())
-                    } else {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(.secondary)
-                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(stream.virtualDisplayActive ? Color.black.opacity(0.65) : .secondary)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(stream.virtualDisplayActive ? .black : .white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6.5)
+                .padding(.horizontal, 8.5)
+                .padding(.vertical, 6)
                 .background(stream.virtualDisplayActive ? Color(hex: "#64d2ff") : Color.white.opacity(0.10), in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(stream.virtualDisplayActive ? 0.0 : 0.14), lineWidth: 0.7))
             }
@@ -1818,7 +1807,7 @@ struct ScreenShareView: View {
         guard let d = activeStreamDisplay else { return "切屏" }
         if d.isBuiltIn { return "内屏" }
         let name = displayDisplayName(d)
-        return name.count > 8 ? String(name.prefix(8)) : name
+        return name.count > 6 ? String(name.prefix(6)) : name
     }
 
     private func resolveInitialScreenDisplayID() -> Int {
@@ -1978,8 +1967,8 @@ struct ScreenVideoCanvas: UIViewRepresentable {
         }
 
         private func reportZoomScaleIfChanged(_ scale: CGFloat) {
-            let crossedResetThreshold = (scale > 1.08) != (lastReportedZoomScale > 1.08)
-            guard crossedResetThreshold || abs(scale - lastReportedZoomScale) >= 0.06 else { return }
+            let crossedResetThreshold = (scale > 1.05) != (lastReportedZoomScale > 1.05)
+            guard crossedResetThreshold || abs(scale - lastReportedZoomScale) >= 0.05 else { return }
             lastReportedZoomScale = scale
             DispatchQueue.main.async { [weak self] in
                 self?.parent.onZoomChanged(scale)
@@ -2212,7 +2201,16 @@ struct ScreenVideoCanvas: UIViewRepresentable {
 
         func handleTwoFingerPinchEnded() {
             guard let container else { return }
-            reportZoomScaleIfChanged(container.scrollView.zoomScale)
+            let sv = container.scrollView
+            // Snap tiny accidental <1.06x micro-zooms cleanly back to exact 1.00x so edges never stay silently cropped!
+            if sv.zoomScale < 1.06 {
+                sv.setZoomScale(1.0, animated: true)
+                container.centerVideoInScrollView()
+                sv.contentOffset = CGPoint(x: -sv.contentInset.left, y: -sv.contentInset.top)
+                reportZoomScaleIfChanged(1.0)
+                return
+            }
+            reportZoomScaleIfChanged(sv.zoomScale)
         }
 
         @objc func handleThreeFingerPan(_ g: UIPanGestureRecognizer) {
@@ -2876,22 +2874,38 @@ final class ScreenZoomContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         scrollView.frame = bounds
         if bounds.size != lastLayoutSize {
             let orientationFlipped = lastLayoutSize.width > 1 && lastLayoutSize.height > 1
                 && ((bounds.width > bounds.height) != (lastLayoutSize.width > lastLayoutSize.height))
             let hugeResize = abs(bounds.width - lastLayoutSize.width) > 80 || abs(bounds.height - lastLayoutSize.height) > 80
             lastLayoutSize = bounds.size
-            // Never unexpectedly snap user's zoom back to 1.0x when toggling a small bar/toast!
-            layoutVideoBaseFrame(resetZoom: orientationFlipped || hugeResize || scrollView.zoomScale <= 1.02)
+            // Never unexpectedly snap user's deliberate zoom back to 1.0x when toggling a small bar/toast!
+            layoutVideoBaseFrame(resetZoom: orientationFlipped || hugeResize || scrollView.zoomScale <= 1.05)
         }
+        CATransaction.commit()
     }
 
     private func layoutVideoBaseFrame(resetZoom: Bool) {
         guard bounds.width > 1, bounds.height > 1 else { return }
-        if resetZoom && scrollView.zoomScale != 1.0 {
-            scrollView.setZoomScale(1.0, animated: false)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let prevScale = scrollView.zoomScale
+        // Preserve normalized viewport focus point if keeping a deliberate user zoom across minor bar toggles
+        var focusNorm = CGPoint(x: 0.5, y: 0.5)
+        if !resetZoom && prevScale > 1.05 && scrollView.contentSize.width > 1 && scrollView.contentSize.height > 1 {
+            let visCenterX = scrollView.contentOffset.x + scrollView.bounds.width * 0.5
+            let visCenterY = scrollView.contentOffset.y + scrollView.bounds.height * 0.5
+            focusNorm = CGPoint(
+                x: max(0.0, min(1.0, visCenterX / scrollView.contentSize.width)),
+                y: max(0.0, min(1.0, visCenterY / scrollView.contentSize.height))
+            )
         }
+
         let viewW = bounds.width
         let viewH = bounds.height
         let viewAspect = viewW / viewH
@@ -2903,15 +2917,25 @@ final class ScreenZoomContainerView: UIView {
             fitSize = CGSize(width: viewH * videoAspect, height: viewH)
         }
 
-        let prevScale = scrollView.zoomScale
         scrollView.zoomScale = 1.0
-        videoView.frame = CGRect(origin: .zero, size: fitSize)
+        videoView.transform = .identity
+        videoView.bounds = CGRect(origin: .zero, size: fitSize)
+        videoView.center = CGPoint(x: fitSize.width * 0.5, y: fitSize.height * 0.5)
         scrollView.contentSize = fitSize
-        if !resetZoom {
+
+        if !resetZoom && prevScale > 1.05 {
             scrollView.zoomScale = prevScale
-        }
-        centerVideoInScrollView()
-        if resetZoom {
+            centerVideoInScrollView()
+            let maxOffX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
+            let maxOffY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+            let targetX = focusNorm.x * scrollView.contentSize.width - scrollView.bounds.width * 0.5
+            let targetY = focusNorm.y * scrollView.contentSize.height - scrollView.bounds.height * 0.5
+            scrollView.contentOffset = CGPoint(
+                x: max(-scrollView.contentInset.left, min(maxOffX - scrollView.contentInset.right, targetX)),
+                y: max(-scrollView.contentInset.top, min(maxOffY - scrollView.contentInset.bottom, targetY))
+            )
+        } else {
+            centerVideoInScrollView()
             scrollView.contentOffset = CGPoint(x: -scrollView.contentInset.left, y: -scrollView.contentInset.top)
         }
     }

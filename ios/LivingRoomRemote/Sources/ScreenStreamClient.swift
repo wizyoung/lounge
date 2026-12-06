@@ -428,6 +428,9 @@ final class ScreenStreamClient: ObservableObject {
         virtualDisplayActive = false
         virtualDisplayID = 0
         let state = decodeState
+        if let layer = displayLayer {
+            layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        }
         decodeQueue.async {
             state.resetPacing()
             state.waitingForKeyframe = true
@@ -448,6 +451,9 @@ final class ScreenStreamClient: ObservableObject {
         virtualDisplayRequested = enabled
         virtualDisplayNotice = nil
         let state = decodeState
+        if let layer = displayLayer {
+            layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        }
         decodeQueue.async {
             state.resetPacing()
             state.waitingForKeyframe = true
@@ -469,6 +475,9 @@ final class ScreenStreamClient: ObservableObject {
         guard abs(oldW - newW) >= 24 || abs(oldH - newH) >= 24 else { return }
         virtualLogicalSize = viewportSize
         if case .streaming = status {
+            if let layer = displayLayer {
+                layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+            }
             let state = decodeState
             decodeQueue.async {
                 state.resetPacing()
