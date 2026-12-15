@@ -874,7 +874,7 @@ func (d *desktop) executeFast(cmd Command, state State) error {
 		return handleDockSwipe(cmd.Value, cmd.DX, cmd.DY)
 
 	case "pinch-zoom":
-		return handlePinchZoom(cmd.DX, cmd.DY)
+		return handlePinchZoom(cmd.DX, cmd.DY, cmd.sessionGen)
 
 	case "window-layout":
 		noteRemoteInteraction()

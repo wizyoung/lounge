@@ -357,17 +357,20 @@ type usbDeviceSession struct {
 	mu        sync.Mutex
 	conn      net.Conn
 	writeMu   sync.Mutex
-	streams   map[uint32]net.Conn
-	authed    bool
-	closed    bool
-	closeOnce sync.Once
+	streams       map[uint32]net.Conn
+	streamTokens  map[uint32]uint64
+	inputGen      uint64
+	authed        bool
+	closed        bool
+	closeOnce     sync.Once
 }
 
 func newUSBDeviceSession(bridge *USBDirectBridge, deviceID int) *usbDeviceSession {
 	return &usbDeviceSession{
-		bridge:   bridge,
-		deviceID: deviceID,
-		streams:  make(map[uint32]net.Conn),
+		bridge:       bridge,
+		deviceID:     deviceID,
+		streams:      make(map[uint32]net.Conn),
+		streamTokens: make(map[uint32]uint64),
 	}
 }
 
@@ -383,12 +386,15 @@ func (s *usbDeviceSession) close() {
 		s.closed = true
 		c := s.conn
 		streams := s.streams
+		tokens := s.streamTokens
 		s.streams = make(map[uint32]net.Conn)
+		s.streamTokens = make(map[uint32]uint64)
 		s.mu.Unlock()
 		if c != nil {
 			_ = c.Close()
 		}
-		for _, st := range streams {
+		for sid, st := range streams {
+			unbindTunnelAddr(st.LocalAddr().String(), tokens[sid])
 			_ = st.Close()
 		}
 	})
@@ -451,9 +457,16 @@ func (s *usbDeviceSession) run() {
 		return
 	}
 
+	usbInputGen := registerInputSession("")
 	s.mu.Lock()
 	s.authed = true
+	s.inputGen = usbInputGen
 	s.mu.Unlock()
+
+	defer func() {
+		unregisterInputSession(usbInputGen)
+		releaseHeldPointerStateForSession(usbInputGen)
+	}()
 
 	// Heartbeat loop detects dead cables cleanly
 	stopPing := make(chan struct{})
@@ -483,7 +496,7 @@ func (s *usbDeviceSession) run() {
 		switch ft {
 		case lrmuxPointer:
 			// Ultra-fast <0.5ms 120Hz binary pointer datagram over USB wire
-			dispatchBinaryPointerPacket(s.bridge.controller, s.bridge.getTokenTag(), body)
+			dispatchBinaryPointerPacketWithSession(s.bridge.controller, s.bridge.getTokenTag(), body, usbInputGen)
 		case lrmuxOpen:
 			s.handleOpen(sid)
 		case lrmuxData:
@@ -517,7 +530,12 @@ func (s *usbDeviceSession) handleOpen(streamID uint32) {
 		return
 	}
 	if prev, exists := s.streams[streamID]; exists {
+		unbindTunnelAddr(prev.LocalAddr().String(), s.streamTokens[streamID])
+		delete(s.streamTokens, streamID)
 		_ = prev.Close()
+	}
+	if s.inputGen != 0 {
+		s.streamTokens[streamID] = bindTunnelAddrToInputSession(local.LocalAddr().String(), s.inputGen)
 	}
 	s.streams[streamID] = local
 	s.mu.Unlock()
@@ -561,9 +579,12 @@ func (s *usbDeviceSession) handleData(streamID uint32, body []byte) {
 func (s *usbDeviceSession) closeStream(streamID uint32) {
 	s.mu.Lock()
 	st := s.streams[streamID]
+	tok := s.streamTokens[streamID]
 	delete(s.streams, streamID)
+	delete(s.streamTokens, streamID)
 	s.mu.Unlock()
 	if st != nil {
+		unbindTunnelAddr(st.LocalAddr().String(), tok)
 		_ = st.Close()
 	}
 }

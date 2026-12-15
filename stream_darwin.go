@@ -225,6 +225,27 @@ var screenWSUpgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
+// Serializes non-audio screen stream ownership and virtual-display transitions so an
+// overlapping disconnect or rapid virtual OFF->ON toggle never clobbers the live stream.
+var screenStreamState struct {
+	mu                 sync.Mutex
+	activeGen          uint64
+	virtualEpoch       uint64
+	lastConfigSeq      uint64
+	wantVirtual        bool
+	explicitVirtualOff bool
+	closing            bool
+}
+
+func restoreMovedVirtualWindowsIfEpoch(epoch uint64) {
+	screenStreamState.mu.Lock()
+	defer screenStreamState.mu.Unlock()
+	if screenStreamState.virtualEpoch != epoch || screenStreamState.wantVirtual {
+		return
+	}
+	restoreMovedVirtualWindows()
+}
+
 var audioWSUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 32768,
@@ -448,7 +469,7 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	displayID := parseIntClamp(q.Get("display"), 0, 0, 1<<31-1)
-	maxWidth := parseIntClamp(q.Get("maxWidth"), 1920, 640, 3840)
+	maxWidth := (parseIntClamp(q.Get("maxWidth"), 1920, 640, 3840) / 2) * 2
 	fps := parseIntClamp(q.Get("fps"), 60, 15, 60)
 	bitrate := parseIntClamp(q.Get("bitrate"), 4500000, 500000, 25000000)
 	if virtualEnabled && maxWidth >= 1920 && bitrate >= 4500000 && bitrate < 9000000 {
@@ -531,6 +552,23 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	done := make(chan struct{})
+	var myLastConfigSeq atomic.Uint64
+	var myStreamGen uint64
+	if !audioOnly {
+		screenStreamState.mu.Lock()
+		screenStreamState.activeGen++
+		myStreamGen = screenStreamState.activeGen
+		screenStreamState.closing = false
+		screenStreamState.wantVirtual = virtualEnabled
+		screenStreamState.explicitVirtualOff = !virtualEnabled
+		screenStreamState.lastConfigSeq = 0
+		if virtualEnabled {
+			screenStreamState.virtualEpoch++
+		} else {
+			setActiveVirtualDisplayForFollow(0)
+		}
+		screenStreamState.mu.Unlock()
+	}
 	var audioLane *dedicatedAudioLane
 	if !audioOnly && sid != "" {
 		audioLane = registerAudioLane(sid, done)
@@ -541,13 +579,29 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 		closeOnce.Do(func() {
 			close(done)
 			setHoldsMute(false)
-			setActiveVirtualDisplayForFollow(0)
-			clearLockedPointerDisplay()
+			var shutdownEpoch uint64
+			if !audioOnly {
+				screenStreamState.mu.Lock()
+				if screenStreamState.activeGen == myStreamGen {
+					screenStreamState.closing = true
+					screenStreamState.wantVirtual = false
+					screenStreamState.explicitVirtualOff = true
+					screenStreamState.virtualEpoch++
+					shutdownEpoch = screenStreamState.virtualEpoch
+					setActiveVirtualDisplayForFollow(0)
+					clearLockedPointerDisplay()
+				} else if !screenStreamState.wantVirtual {
+					// A newer stream took over on a physical display: still restore any windows
+					// previously moved onto this stream's virtual display once our helper exits.
+					shutdownEpoch = screenStreamState.virtualEpoch
+				}
+				screenStreamState.mu.Unlock()
+			}
 			stdinMu.Lock()
 			_, _ = stdin.Write([]byte("{\"cmd\":\"stop\"}\n"))
 			_ = stdin.Close()
 			stdinMu.Unlock()
-			go func() {
+			go func(epoch uint64) {
 				// Allow 1200ms so Privacy Curtain can safely lock Mac screen before restoring display gamma.
 				timer := time.AfterFunc(1200*time.Millisecond, func() {
 					if cmd.Process != nil {
@@ -556,10 +610,12 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				})
 				_ = cmd.Wait()
 				timer.Stop()
-				// Wait briefly for macOS WindowServer to finish virtual display removal before restoring window frames.
-				time.Sleep(260 * time.Millisecond)
-				restoreMovedVirtualWindows()
-			}()
+				if epoch != 0 {
+					// Wait briefly for macOS WindowServer to finish virtual display removal before restoring window frames.
+					time.Sleep(260 * time.Millisecond)
+					restoreMovedVirtualWindowsIfEpoch(epoch)
+				}
+			}(shutdownEpoch)
 		})
 	}
 	defer shutdown()
@@ -633,12 +689,10 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 		changed := next != currentBitrate
 		if changed {
 			currentBitrate = next
-		}
-		aimdMu.Unlock()
-		if changed {
 			msg, _ := json.Marshal(map[string]any{"cmd": "bitrate", "bitrate": next})
 			sendHelperCmd(msg)
 		}
+		aimdMu.Unlock()
 	}
 
 	recordFrameSent := func(ptsUs uint64, sentAt time.Time, size int) {
@@ -797,9 +851,9 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 		}
 		currentBitrate = next
 		lastRecovery = now
-		aimdMu.Unlock()
 		msg, _ := json.Marshal(map[string]any{"cmd": "bitrate", "bitrate": next})
 		sendHelperCmd(msg)
+		aimdMu.Unlock()
 	}
 
 	// 1) Read binary framed packets from LivingRoomStream stdout
@@ -826,19 +880,68 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 
 			msgType := payload[0]
 			if msgType == 0x01 || msgType == 0x02 || msgType == 0x04 {
+				staleCtrl := false
 				if msgType == 0x01 && len(payload) > 2 {
-					var readyMeta struct {
+					var ctrlMeta struct {
 						Type                 string `json:"type"`
+						Ok                   bool   `json:"ok"`
+						ConfigSeq            uint64 `json:"configSeq"`
 						VirtualDisplayActive bool   `json:"virtualDisplayActive"`
 						VirtualDisplayID     uint32 `json:"virtualDisplayId"`
 					}
-					if json.Unmarshal(payload[1:], &readyMeta) == nil && readyMeta.Type == "ready" {
-						if readyMeta.VirtualDisplayActive && readyMeta.VirtualDisplayID > 0 {
-							setActiveVirtualDisplayForFollow(readyMeta.VirtualDisplayID)
-						} else {
-							setActiveVirtualDisplayForFollow(0)
+					if json.Unmarshal(payload[1:], &ctrlMeta) == nil && !audioOnly {
+						switch ctrlMeta.Type {
+						case "ready":
+							if ctrlMeta.ConfigSeq < myLastConfigSeq.Load() {
+								staleCtrl = true
+								break
+							}
+							screenStreamState.mu.Lock()
+							if screenStreamState.activeGen == myStreamGen && !screenStreamState.closing {
+								if ctrlMeta.ConfigSeq < screenStreamState.lastConfigSeq {
+									staleCtrl = true
+									screenStreamState.mu.Unlock()
+									break
+								}
+								if ctrlMeta.VirtualDisplayActive && ctrlMeta.VirtualDisplayID > 0 {
+									if !screenStreamState.explicitVirtualOff {
+										screenStreamState.wantVirtual = true
+										screenStreamState.virtualEpoch++
+										setActiveVirtualDisplayForFollow(ctrlMeta.VirtualDisplayID)
+									}
+								} else {
+									screenStreamState.wantVirtual = false
+									screenStreamState.virtualEpoch++
+									setActiveVirtualDisplayForFollow(0)
+									restoreMovedVirtualWindows()
+								}
+							}
+							screenStreamState.mu.Unlock()
+						case "virtual_notice":
+							if !ctrlMeta.Ok {
+								if ctrlMeta.ConfigSeq < myLastConfigSeq.Load() {
+									staleCtrl = true
+									break
+								}
+								screenStreamState.mu.Lock()
+								if screenStreamState.activeGen == myStreamGen && !screenStreamState.closing {
+									if ctrlMeta.ConfigSeq < screenStreamState.lastConfigSeq {
+										staleCtrl = true
+										screenStreamState.mu.Unlock()
+										break
+									}
+									screenStreamState.wantVirtual = false
+									screenStreamState.virtualEpoch++
+									setActiveVirtualDisplayForFollow(0)
+									restoreMovedVirtualWindows()
+								}
+								screenStreamState.mu.Unlock()
+							}
 						}
 					}
+				}
+				if staleCtrl {
+					continue
 				}
 				select {
 				case ctrlCh <- payload:
@@ -919,6 +1022,10 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// 2) Read client control JSON (display switch, quality/bitrate change, audio toggle, keyframe, ping)
+	var clientConfigSeq uint64
+	curMaxW := maxWidth
+	curFPS := fps
+	curVirtual := virtualEnabled
 	go func() {
 		defer shutdown()
 		conn.SetReadLimit(16 * 1024)
@@ -981,25 +1088,27 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				})
 				sendHelperCmd(clean)
 			case "config":
-				newMaxW := clampInt(req.MaxWidth, 640, 3840)
+				clientConfigSeq++
+				myLastConfigSeq.Store(clientConfigSeq)
+				newMaxW := (clampInt(req.MaxWidth, 640, 3840) / 2) * 2
+				newFPS := clampInt(req.FPS, 15, 60)
 				newBitrate := clampInt(req.Bitrate, 500000, 25000000)
-				if req.Virtual != nil && *req.Virtual && newMaxW >= 1920 && newBitrate >= 4500000 && newBitrate < 9000000 {
+				nextVirtual := curVirtual
+				if req.Virtual != nil {
+					nextVirtual = *req.Virtual
+				}
+				if nextVirtual && newMaxW >= 1920 && newBitrate >= 4500000 && newBitrate < 9000000 {
 					newBitrate = 9000000
 				}
 				if isTCP {
 					_ = tcpConn.SetWriteBuffer(clampInt(newBitrate/24, 256*1024, 512*1024))
 				}
-				aimdMu.Lock()
-				targetBitrate = newBitrate
-				currentBitrate = newBitrate
-				lastCongestion = time.Time{}
-				lastRecovery = time.Time{}
-				aimdMu.Unlock()
 				m := map[string]any{
 					"cmd":       "config",
+					"configSeq": clientConfigSeq,
 					"displayId": req.DisplayID,
 					"maxWidth":  newMaxW,
-					"fps":       clampInt(req.FPS, 15, 60),
+					"fps":       newFPS,
 					"bitrate":   newBitrate,
 				}
 				if req.Audio != nil {
@@ -1013,14 +1122,34 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				if req.Privacy != nil {
 					m["privacy"] = *req.Privacy
 				}
+				if !audioOnly {
+					screenStreamState.mu.Lock()
+					if screenStreamState.activeGen == myStreamGen && !screenStreamState.closing {
+						screenStreamState.lastConfigSeq = clientConfigSeq
+					}
+					screenStreamState.mu.Unlock()
+				}
 				if req.Virtual != nil {
 					m["virtual"] = *req.Virtual
-					if !*req.Virtual {
-						setActiveVirtualDisplayForFollow(0)
-						go func() {
-							time.Sleep(420 * time.Millisecond)
-							restoreMovedVirtualWindows()
-						}()
+					if !audioOnly {
+						var restoreEpoch uint64
+						screenStreamState.mu.Lock()
+						if screenStreamState.activeGen == myStreamGen && !screenStreamState.closing {
+							screenStreamState.wantVirtual = *req.Virtual
+							screenStreamState.explicitVirtualOff = !*req.Virtual
+							screenStreamState.virtualEpoch++
+							if !*req.Virtual {
+								restoreEpoch = screenStreamState.virtualEpoch
+								setActiveVirtualDisplayForFollow(0)
+							}
+						}
+						screenStreamState.mu.Unlock()
+						if restoreEpoch != 0 {
+							go func(epoch uint64) {
+								time.Sleep(420 * time.Millisecond)
+								restoreMovedVirtualWindowsIfEpoch(epoch)
+							}(restoreEpoch)
+						}
 					}
 				}
 				if req.VirtualWidth > 0 {
@@ -1039,7 +1168,21 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				highQueueStreak = 0
 				flowMu.Unlock()
 				clean, _ := json.Marshal(m)
+				// Hold aimdMu across updating AIMD state + writing config to helper stdin so
+				// concurrent AIMD bitrate commands and config resets arrive at Swift in exact lock order.
+				aimdMu.Lock()
+				qualityChanged := newBitrate != targetBitrate || newMaxW != curMaxW || newFPS != curFPS || nextVirtual != curVirtual
+				if qualityChanged {
+					targetBitrate = newBitrate
+					currentBitrate = newBitrate
+					lastCongestion = time.Time{}
+					lastRecovery = time.Time{}
+				}
+				curMaxW = newMaxW
+				curFPS = newFPS
+				curVirtual = nextVirtual
 				sendHelperCmd(clean)
+				aimdMu.Unlock()
 			case "stop":
 				return
 			}
@@ -1054,7 +1197,27 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	aimdTicker := time.NewTicker(2 * time.Second)
 	defer aimdTicker.Stop()
 
+	isStaleCtrlPayload := func(payload []byte) bool {
+		if audioOnly || len(payload) <= 2 || payload[0] != 0x01 {
+			return false
+		}
+		var meta struct {
+			Type      string `json:"type"`
+			ConfigSeq uint64 `json:"configSeq"`
+		}
+		if json.Unmarshal(payload[1:], &meta) != nil {
+			return false
+		}
+		if meta.Type != "ready" && meta.Type != "virtual_notice" {
+			return false
+		}
+		return meta.ConfigSeq < myLastConfigSeq.Load()
+	}
+
 	writePacket := func(payload []byte) bool {
+		if isStaleCtrlPayload(payload) {
+			return true
+		}
 		t0 := time.Now()
 		_ = conn.SetWriteDeadline(t0.Add(10 * time.Second))
 		if err := conn.WriteMessage(websocket.BinaryMessage, payload); err != nil {

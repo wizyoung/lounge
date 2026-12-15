@@ -167,7 +167,7 @@ func postKeyCodeFlags(code uint16, flags uint64) error {
 	if down == 0 {
 		return errors.New("无法创建键盘事件")
 	}
-	quartz.setFlags(down, flags)
+	quartz.setFlags(down, mergeNativeKeyFlags(down, flags))
 	quartz.post(0, down)
 	quartz.release(down)
 
@@ -181,7 +181,7 @@ func postKeyCodeFlags(code uint16, flags uint64) error {
 	if up == 0 {
 		return errors.New("无法创建键盘释放事件")
 	}
-	quartz.setFlags(up, flags)
+	quartz.setFlags(up, mergeNativeKeyFlags(up, flags))
 	quartz.post(0, up)
 	quartz.release(up)
 
@@ -1011,6 +1011,7 @@ var pinchZoomState struct {
 	mu       sync.Mutex
 	active   bool
 	gen      uint64
+	ownerGen uint64
 	accum    float64
 	lastSent time.Time
 	endTimer *time.Timer
@@ -1033,7 +1034,7 @@ func postMagnifyRaw(phase int64, mag float64) {
 	quartz.post(1, ev)                // kCGSessionEventTap (safe session tap, same as DockSwipe)
 }
 
-func handlePinchZoom(deltaMag float64, phaseVal float64) error {
+func handlePinchZoom(deltaMag float64, phaseVal float64, sessionGen uint64) error {
 	if err := loadPointer(); err != nil {
 		return err
 	}
@@ -1052,9 +1053,11 @@ func handlePinchZoom(deltaMag float64, phaseVal float64) error {
 	pinchZoomState.mu.Lock()
 	defer pinchZoomState.mu.Unlock()
 
-	if pinchZoomState.endTimer != nil {
-		pinchZoomState.endTimer.Stop()
-		pinchZoomState.endTimer = nil
+	stopWatchdog := func() {
+		if pinchZoomState.endTimer != nil {
+			pinchZoomState.endTimer.Stop()
+			pinchZoomState.endTimer = nil
+		}
 	}
 
 	armWatchdog := func(gen uint64) {
@@ -1063,18 +1066,30 @@ func handlePinchZoom(deltaMag float64, phaseVal float64) error {
 			defer pinchZoomState.mu.Unlock()
 			if pinchZoomState.gen == gen && pinchZoomState.active {
 				pinchZoomState.active = false
+				pinchZoomState.ownerGen = 0
 				pinchZoomState.accum = 0
 				postMagnifyRaw(4, 0)
 			}
 		})
 	}
 
+	ownerGen := sessionGen
 	switch phase {
 	case 1: // Began
+		if ownerGen != 0 && !isInputSessionActive(ownerGen) {
+			return nil
+		}
 		if pinchZoomState.active {
+			if pinchZoomState.ownerGen > ownerGen {
+				return nil
+			}
+			stopWatchdog()
 			postMagnifyRaw(4, 0)
+		} else {
+			stopWatchdog()
 		}
 		pinchZoomState.gen++
+		pinchZoomState.ownerGen = ownerGen
 		pinchZoomState.active = true
 		pinchZoomState.accum = 0
 		pinchZoomState.lastSent = time.Time{}
@@ -1082,8 +1097,22 @@ func handlePinchZoom(deltaMag float64, phaseVal float64) error {
 		armWatchdog(pinchZoomState.gen)
 
 	case 2: // Changed (continuous finger-following, capped cleanly at ~60Hz)
-		if !pinchZoomState.active {
+		if ownerGen != 0 && !isInputSessionActive(ownerGen) {
+			return nil
+		}
+		if pinchZoomState.active {
+			if pinchZoomState.ownerGen != ownerGen {
+				if pinchZoomState.ownerGen == 0 || isNewerSessionFromSamePeer(pinchZoomState.ownerGen, ownerGen) {
+					pinchZoomState.ownerGen = ownerGen
+				} else {
+					return nil
+				}
+			}
+			stopWatchdog()
+		} else {
+			stopWatchdog()
 			pinchZoomState.gen++
+			pinchZoomState.ownerGen = ownerGen
 			pinchZoomState.active = true
 			pinchZoomState.accum = 0
 			pinchZoomState.lastSent = time.Time{}
@@ -1102,17 +1131,39 @@ func handlePinchZoom(deltaMag float64, phaseVal float64) error {
 		armWatchdog(pinchZoomState.gen)
 
 	case 4, 8: // Ended or Cancelled
-		if !pinchZoomState.active {
+		canEndUnowned := pinchZoomState.ownerGen == 0 && (ownerGen == 0 || isInputSessionActive(ownerGen))
+		if !pinchZoomState.active || (!canEndUnowned && pinchZoomState.ownerGen != ownerGen && !isNewerSessionFromSamePeer(pinchZoomState.ownerGen, ownerGen)) {
 			return nil
 		}
+		stopWatchdog()
 		if phase == 4 && math.Abs(pinchZoomState.accum) > 0.0005 {
 			postMagnifyRaw(2, math.Max(-0.35, math.Min(0.35, pinchZoomState.accum)))
 		}
 		pinchZoomState.accum = 0
 		pinchZoomState.active = false
+		pinchZoomState.ownerGen = 0
 		postMagnifyRaw(phase, 0)
 	}
 	return nil
+}
+
+func cancelActivePinchZoomForSession(sessionGen uint64) {
+	pinchZoomState.mu.Lock()
+	defer pinchZoomState.mu.Unlock()
+	if !pinchZoomState.active || !shouldReleaseOnDisconnect(pinchZoomState.ownerGen, sessionGen) {
+		return
+	}
+	if pinchZoomState.endTimer != nil {
+		pinchZoomState.endTimer.Stop()
+		pinchZoomState.endTimer = nil
+	}
+	pinchZoomState.active = false
+	pinchZoomState.ownerGen = 0
+	pinchZoomState.accum = 0
+	pinchZoomState.gen++
+	if loadPointer() == nil && pointerPermissionFast() {
+		postMagnifyRaw(8, 0) // CGSGesturePhase Cancelled
+	}
 }
 
 // --- Real-Time macOS Lock Screen Detection (CGSessionCopyCurrentDictionary) ---

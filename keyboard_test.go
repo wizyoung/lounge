@@ -113,6 +113,41 @@ func TestProbeSystemFocusedInputNoCrash(t *testing.T) {
 	_ = probeSystemFocusedInput()
 }
 
+func TestMergeNativeKeyFlags(t *testing.T) {
+	if err := loadPointer(); err != nil {
+		t.Fatalf("loadPointer failed: %v", err)
+	}
+	keySrc := quartz.sourceCreate(-1)
+	if keySrc != 0 {
+		defer quartz.release(keySrc)
+	}
+
+	cases := []struct {
+		name     string
+		code     uint16
+		explicit uint64
+		want     uint64
+	}{
+		{"left", universalMacKeyCodes["left"], cgFlagControl, cgFlagControl | cgFlagNumericPad | cgFlagSecondaryFn},
+		{"up", universalMacKeyCodes["up"], cgFlagControl, cgFlagControl | cgFlagNumericPad | cgFlagSecondaryFn},
+		{"f1", universalMacKeyCodes["f1"], 0, cgFlagSecondaryFn},
+		{"a", universalMacKeyCodes["a"], cgFlagCommand, cgFlagCommand},
+	}
+	for _, tc := range cases {
+		for _, down := range []bool{true, false} {
+			ev := quartz.keyboard(keySrc, tc.code, down)
+			if ev == 0 {
+				t.Fatalf("failed to create CGEvent for %s down=%v", tc.name, down)
+			}
+			got := mergeNativeKeyFlags(ev, tc.explicit)
+			quartz.release(ev)
+			if got != tc.want {
+				t.Fatalf("%s(down=%v) mergeNativeKeyFlags(%#x) = %#x, want %#x", tc.name, down, tc.explicit, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestChromeCGWindowListing(t *testing.T) {
 	// Non-destructive verification that CGWindowList sees Chrome windows across all Spaces.
 	wins := listAllChromeCGWindows()

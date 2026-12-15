@@ -111,13 +111,29 @@ func (u *UDPPointerServer) serve() {
 			}
 			continue
 		}
-		dispatchBinaryPointerPacket(u.controller, expected, buf[:n])
+		peerIP := ""
+		if remoteAddr != nil {
+			if ap := remoteAddr.AddrPort(); ap.Addr().IsValid() {
+				peerIP = ap.Addr().Unmap().String()
+			}
+		}
+		sessionGen := lookupInputSessionGenByPeer(peerIP)
+		// Never let a trailing UDP packet from a disconnected/unregistered peer start or terminate a
+		// stateful drag or pinch gesture that belongs to another/unowned session.
+		if sessionGen == 0 && (buf[8] == 6 || buf[8] == 7 || buf[8] == 11) {
+			continue
+		}
+		dispatchBinaryPointerPacketWithSession(u.controller, expected, buf[:n], sessionGen)
 	}
 }
 
 // dispatchBinaryPointerPacket decodes and executes a fixed 17-byte authenticated binary pointer datagram.
 // Shared identically by LAN UDP (47832), Apple AWDL P2P UDP, and native USB usbmuxd fast-lane frames.
 func dispatchBinaryPointerPacket(controller *Controller, expected [8]byte, buf []byte) bool {
+	return dispatchBinaryPointerPacketWithSession(controller, expected, buf, 0)
+}
+
+func dispatchBinaryPointerPacketWithSession(controller *Controller, expected [8]byte, buf []byte, sessionGen uint64) bool {
 	if len(buf) < 17 {
 		return false
 	}
@@ -131,9 +147,9 @@ func dispatchBinaryPointerPacket(controller *Controller, expected [8]byte, buf [
 
 	switch opcode {
 	case 1: // move
-		_, _ = controller.Send(Command{Kind: "pointer-move", DX: float64(v1), DY: float64(v2)})
+		_, _ = controller.Send(Command{Kind: "pointer-move", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
 	case 2: // scroll
-		_, _ = controller.Send(Command{Kind: "pointer-scroll", DX: float64(v1), DY: float64(v2)})
+		_, _ = controller.Send(Command{Kind: "pointer-scroll", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
 	case 3: // click
 		btn := "left"
 		switch int(v1) {
@@ -142,25 +158,25 @@ func dispatchBinaryPointerPacket(controller *Controller, expected [8]byte, buf [
 		case 2:
 			btn = "double"
 		}
-		_, _ = controller.Send(Command{Kind: "pointer-click", Value: btn})
+		_, _ = controller.Send(Command{Kind: "pointer-click", Value: btn, sessionGen: sessionGen})
 	case 4: // center
-		_, _ = controller.Send(Command{Kind: "pointer-start"})
+		_, _ = controller.Send(Command{Kind: "pointer-start", sessionGen: sessionGen})
 	case 5: // scroll-end (2 fingers lifted -> authentic macOS Magic Trackpad momentum phase)
-		_, _ = controller.Send(Command{Kind: "pointer-scroll-end"})
+		_, _ = controller.Send(Command{Kind: "pointer-scroll-end", sessionGen: sessionGen})
 	case 6: // drag-start (left mouse down for file/window dragging)
-		_, _ = controller.Send(Command{Kind: "pointer-drag-start"})
+		_, _ = controller.Send(Command{Kind: "pointer-drag-start", sessionGen: sessionGen})
 	case 7: // drag-end (left mouse up to drop)
-		_, _ = controller.Send(Command{Kind: "pointer-drag-end"})
+		_, _ = controller.Send(Command{Kind: "pointer-drag-end", sessionGen: sessionGen})
 	case 8: // volume-scrub (2-finger vertical slide in fullscreen: v1 = target volume 0..100)
-		_, _ = controller.Send(Command{Kind: "volume-scrub", DX: float64(v1)})
+		_, _ = controller.Send(Command{Kind: "volume-scrub", DX: float64(v1), sessionGen: sessionGen})
 	case 9: // seek-scrub (2-finger horizontal slide in fullscreen: v1 = delta sec, v2 = 0:preview 1:commit 2:cancel)
-		_, _ = controller.Send(Command{Kind: "seek-scrub", DX: float64(v1), DY: float64(v2)})
+		_, _ = controller.Send(Command{Kind: "seek-scrub", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
 	case 10: // dock-swipe (3-finger Space switch / Mission Control: v1 = originOffset, v2 = axis*10 + phase)
-		_, _ = controller.Send(Command{Kind: "dock-swipe", DX: float64(v1), DY: float64(v2)})
+		_, _ = controller.Send(Command{Kind: "dock-swipe", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
 	case 11: // pinch-zoom (2-finger native macOS Magnify gesture: v1 = deltaMag, v2 = phase 1/2/4/8)
-		_, _ = controller.Send(Command{Kind: "pinch-zoom", DX: float64(v1), DY: float64(v2)})
+		_, _ = controller.Send(Command{Kind: "pinch-zoom", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
 	case 12: // pointer-abs hover move (120Hz absolute cursor move for Mac-to-Mac direct mouse control)
-		_, _ = controller.Send(Command{Kind: "pointer-abs", Value: "move", DX: float64(v1), DY: float64(v2)})
+		_, _ = controller.Send(Command{Kind: "pointer-abs", Value: "move", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
 	default:
 		return false
 	}

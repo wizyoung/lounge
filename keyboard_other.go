@@ -32,7 +32,7 @@ func handleDockSwipe(string, float64, float64) error {
 	return errors.New("桌面切换仅在 macOS 上可用")
 }
 
-func handlePinchZoom(float64, float64) error {
+func handlePinchZoom(float64, float64, uint64) error {
 	return errors.New("双指缩放仅在 macOS 上可用")
 }
 

@@ -66,6 +66,7 @@ var quartz struct {
 	setType        func(uintptr, uint32)
 	setInteger     func(uintptr, uint32, int64)
 	setDouble      func(uintptr, uint32, float64)
+	getFlags       func(uintptr) uint64
 	setFlags       func(uintptr, uint64)
 	post           func(uint32, uintptr)
 	mainDisplayID     func() uint32
@@ -88,6 +89,8 @@ type machTimebaseInfo struct {
 	Denom uint32
 }
 
+var pointerButtonMu sync.RWMutex
+
 // smoothPointer maintains an authoritative virtual cursor with ZERO-LAG direct 1:1 120Hz passthrough
 // on clean LAN/USB/AWDL, and automatically engages a gentle 120Hz mach_wait_until de-jitter smoother
 // only when genuine WAN/5G Tailscale bursts clump packets (configurable via smoothMode: auto/off/on),
@@ -103,6 +106,8 @@ var smoothPointer struct {
 	lastRoundX  float64
 	lastRoundY  float64
 	dragging        bool
+	dragGen         uint64
+	absClickGen     uint64
 	absClickState   int64
 	lastAbsDownTime time.Time
 	lastAbsDownPt   cursorPoint
@@ -146,11 +151,12 @@ var permCache struct {
 }
 
 var clickTracker struct {
-	mu       sync.Mutex
-	lastTime time.Time
-	lastPt   cursorPoint
-	lastBtn  string
-	count    int64
+	mu         sync.Mutex
+	lastTime   time.Time
+	lastPt     cursorPoint
+	lastBtn    string
+	count      int64
+	sessionGen uint64
 }
 
 var volumeCache struct {
@@ -194,6 +200,7 @@ func loadPointer() error {
 			{&quartz.setType, cg, "CGEventSetType"},
 			{&quartz.setInteger, cg, "CGEventSetIntegerValueField"},
 			{&quartz.setDouble, cg, "CGEventSetDoubleValueField"},
+			{&quartz.getFlags, cg, "CGEventGetFlags"},
 			{&quartz.setFlags, cg, "CGEventSetFlags"},
 			{&quartz.post, cg, "CGEventPost"},
 			{&quartz.mainDisplayID, cg, "CGMainDisplayID"},
@@ -587,6 +594,56 @@ func clearLockedPointerDisplay() {
 	smoothPointer.mu.Unlock()
 }
 
+// releaseHeldPointerStateForSession cleanly releases any stuck left-mouse drag, click streak,
+// or active pinch gesture owned by sessionGen when a client disconnects mid-gesture.
+// Passing sessionGen == 0 unconditionally releases all held pointer/pinch state.
+func releaseHeldPointerStateForSession(sessionGen uint64) {
+	cancelActivePinchZoomForSession(sessionGen)
+
+	pointerButtonMu.Lock()
+	defer pointerButtonMu.Unlock()
+
+	smoothPointer.mu.Lock()
+	var wasDragging bool
+	var pt cursorPoint
+	var initialized bool
+	if shouldReleaseOnDisconnect(smoothPointer.dragGen, sessionGen) {
+		wasDragging = smoothPointer.dragging
+		smoothPointer.dragging = false
+		smoothPointer.dragGen = 0
+		pt = cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}
+		initialized = smoothPointer.initialized
+	}
+	if shouldReleaseOnDisconnect(smoothPointer.absClickGen, sessionGen) {
+		smoothPointer.absClickGen = 0
+		smoothPointer.absClickState = 0
+		smoothPointer.lastAbsDownTime = time.Time{}
+		smoothPointer.lastAbsDownPt = cursorPoint{}
+	}
+	smoothPointer.mu.Unlock()
+
+	clickTracker.mu.Lock()
+	if shouldReleaseOnDisconnect(clickTracker.sessionGen, sessionGen) {
+		clickTracker.lastTime = time.Time{}
+		clickTracker.lastPt = cursorPoint{}
+		clickTracker.lastBtn = ""
+		clickTracker.count = 0
+		clickTracker.sessionGen = 0
+	}
+	clickTracker.mu.Unlock()
+
+	if !wasDragging {
+		return
+	}
+	if loadPointer() != nil || !pointerPermissionFast() {
+		return
+	}
+	if !initialized {
+		pt = currentCursorPoint()
+	}
+	_ = emitMouseEvent(cursorPoint{X: math.Round(pt.X), Y: math.Round(pt.Y)}, 2, 0, 1, 0, 0) // kCGEventLeftMouseUp
+}
+
 func warpCursorHard(pt cursorPoint, displayID uint32) {
 	if quartz.warpCursor != nil {
 		_ = quartz.warpCursor(pt)
@@ -720,6 +777,7 @@ func runSmoothLoop() {
 		}
 		now := time.Now()
 
+		pointerButtonMu.RLock()
 		smoothPointer.mu.Lock()
 		hasPendingMove := math.Abs(smoothPointer.pendingDX) > 0.01 || math.Abs(smoothPointer.pendingDY) > 0.01
 		hasPendingScroll := math.Abs(smoothPointer.scrollX) > 0.03 || math.Abs(smoothPointer.scrollY) > 0.03
@@ -730,9 +788,11 @@ func runSmoothLoop() {
 			if idleTicks >= 120 {
 				smoothPointer.running = false
 				smoothPointer.mu.Unlock()
+				pointerButtonMu.RUnlock()
 				return
 			}
 			smoothPointer.mu.Unlock()
+			pointerButtonMu.RUnlock()
 			continue
 		}
 		idleTicks = 0
@@ -866,6 +926,7 @@ func runSmoothLoop() {
 		if emitMove {
 			_ = emitMouseEvent(movePt, moveEvType, 0, 0, moveDX, moveDY)
 		}
+		pointerButtonMu.RUnlock()
 		for _, sc := range scrolls {
 			emitTrackpadScroll(sc.pt, sc.dx, sc.dy, sc.scrollPhase, sc.momentumPhase)
 		}
@@ -1163,8 +1224,22 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		return emitMouseEvent(center, 5, 0, 0, int64(math.Round(center.X-orig.X)), int64(math.Round(center.Y-orig.Y)))
 
 	case "pointer-move":
+		pointerButtonMu.RLock()
+		defer pointerButtonMu.RUnlock()
+		ownerGen := command.sessionGen
+		if ownerGen != 0 && !isInputSessionActive(ownerGen) {
+			return nil
+		}
 		now := time.Now()
 		smoothPointer.mu.Lock()
+		if smoothPointer.dragging && smoothPointer.dragGen != ownerGen {
+			if smoothPointer.dragGen == 0 || isNewerSessionFromSamePeer(smoothPointer.dragGen, ownerGen) {
+				smoothPointer.dragGen = ownerGen
+			} else {
+				smoothPointer.mu.Unlock()
+				return nil
+			}
+		}
 		syncCursorFromOSLocked()
 		warpPt, didSnap := snapCursorIntoLockedDisplayLocked()
 		lockedID := smoothPointer.lockedDisplayID
@@ -1287,7 +1362,25 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		return nil
 
 	case "pointer-drag-start":
+		pointerButtonMu.Lock()
+		defer pointerButtonMu.Unlock()
+		ownerGen := command.sessionGen
+		if ownerGen != 0 && !isInputSessionActive(ownerGen) {
+			return nil
+		}
 		smoothPointer.mu.Lock()
+		if smoothPointer.dragging && smoothPointer.dragGen > ownerGen {
+			smoothPointer.mu.Unlock()
+			return nil
+		}
+		var releasePrevDrag bool
+		var prevDragPt cursorPoint
+		if smoothPointer.dragging {
+			releasePrevDrag = true
+			prevDragPt = cursorPoint{X: math.Round(smoothPointer.curX), Y: math.Round(smoothPointer.curY)}
+			// Clear dragging before flushPendingMoveLocked so any flushed move emits Move(5) after Up(2), never Dragged(6).
+			smoothPointer.dragging = false
+		}
 		syncCursorFromOSLocked()
 		_, didSnap := snapCursorIntoLockedDisplayLocked()
 		lockedID := smoothPointer.lockedDisplayID
@@ -1298,9 +1391,13 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		smoothPointer.lastRoundX = math.Round(pt.X)
 		smoothPointer.lastRoundY = math.Round(pt.Y)
 		smoothPointer.dragging = true
+		smoothPointer.dragGen = ownerGen
 		smoothPointer.bounds = bounds
 		smoothPointer.lastActive = time.Now()
 		smoothPointer.mu.Unlock()
+		if releasePrevDrag {
+			_ = emitMouseEvent(prevDragPt, 2, 0, 1, 0, 0)
+		}
 		if didSnap {
 			warpCursorHard(pt, lockedID)
 			_ = emitMouseEvent(pt, 5, 0, 0, 0, 0)
@@ -1311,20 +1408,25 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		return emitMouseEvent(pt, 1, 0, 1, 0, 0) // kCGEventLeftMouseDown
 
 	case "pointer-drag-end":
+		pointerButtonMu.Lock()
+		defer pointerButtonMu.Unlock()
+		ownerGen := command.sessionGen
 		smoothPointer.mu.Lock()
-		wasDragging := smoothPointer.dragging
+		canEndUnowned := smoothPointer.dragGen == 0 && (ownerGen == 0 || isInputSessionActive(ownerGen))
+		if !smoothPointer.dragging || (!canEndUnowned && smoothPointer.dragGen != ownerGen && !isNewerSessionFromSamePeer(smoothPointer.dragGen, ownerGen)) {
+			smoothPointer.mu.Unlock()
+			return nil
+		}
 		fPt, fType, fDX, fDY, flushed := flushPendingMoveLocked(bounds)
 		pt := clampForPointerLocked(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
 		smoothPointer.curX = pt.X
 		smoothPointer.curY = pt.Y
 		smoothPointer.dragging = false
+		smoothPointer.dragGen = 0
 		smoothPointer.lastActive = time.Now()
 		smoothPointer.mu.Unlock()
 		if flushed {
 			_ = emitMouseEvent(fPt, fType, 0, 0, fDX, fDY)
-		}
-		if !wasDragging {
-			return nil
 		}
 		return emitMouseEvent(pt, 2, 0, 1, 0, 0) // kCGEventLeftMouseUp
 
@@ -1332,9 +1434,48 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		if math.IsNaN(command.DX) || math.IsNaN(command.DY) || math.IsInf(command.DX, 0) || math.IsInf(command.DY, 0) {
 			return nil
 		}
+		isMoveOnly := command.Value == "" || command.Value == "move"
+		if isMoveOnly {
+			pointerButtonMu.RLock()
+			defer pointerButtonMu.RUnlock()
+		} else {
+			pointerButtonMu.Lock()
+			defer pointerButtonMu.Unlock()
+		}
 		rawPt := cursorPoint{X: command.DX, Y: command.DY}
 		now := time.Now()
+		ownerGen := command.sessionGen
+		if ownerGen != 0 && command.Value != "drag-end" && !isInputSessionActive(ownerGen) {
+			return nil
+		}
 		smoothPointer.mu.Lock()
+		switch command.Value {
+		case "", "move":
+			if smoothPointer.dragging && smoothPointer.dragGen != ownerGen {
+				if smoothPointer.dragGen == 0 || isNewerSessionFromSamePeer(smoothPointer.dragGen, ownerGen) {
+					smoothPointer.dragGen = ownerGen
+				} else {
+					smoothPointer.mu.Unlock()
+					return nil
+				}
+			}
+		case "drag-start":
+			if smoothPointer.dragging && smoothPointer.dragGen > ownerGen {
+				smoothPointer.mu.Unlock()
+				return nil
+			}
+		case "drag-end":
+			canEndUnowned := smoothPointer.dragGen == 0 && (ownerGen == 0 || isInputSessionActive(ownerGen))
+			if !smoothPointer.dragging || (!canEndUnowned && smoothPointer.dragGen != ownerGen && !isNewerSessionFromSamePeer(smoothPointer.dragGen, ownerGen)) {
+				smoothPointer.mu.Unlock()
+				return nil
+			}
+		default: // "left", "right", "double", or any unrecognized click value
+			if smoothPointer.dragging && smoothPointer.dragGen > ownerGen {
+				smoothPointer.mu.Unlock()
+				return nil
+			}
+		}
 		liveCur := currentCursorPoint()
 		pt := clampForPointerLocked(rawPt, bounds)
 		lockedID := smoothPointer.lockedDisplayID
@@ -1352,11 +1493,21 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		smoothPointer.initialized = true
 		smoothPointer.lastActive = now
 		isDragging := smoothPointer.dragging
+		var releasePrevDrag bool
+		var prevDragPt cursorPoint
 		var clickState int64 = 1
 		switch command.Value {
+		case "", "move":
 		case "drag-start":
+			if smoothPointer.dragging {
+				releasePrevDrag = true
+				prevDragPt = cursorPoint{X: math.Round(origX), Y: math.Round(origY)}
+			}
 			smoothPointer.dragging = true
-			if !smoothPointer.lastAbsDownTime.IsZero() &&
+			smoothPointer.dragGen = ownerGen
+			sameSession := smoothPointer.absClickGen == ownerGen
+			smoothPointer.absClickGen = ownerGen
+			if sameSession && !smoothPointer.lastAbsDownTime.IsZero() &&
 				now.Sub(smoothPointer.lastAbsDownTime) <= 420*time.Millisecond &&
 				math.Hypot(newRoundX-smoothPointer.lastAbsDownPt.X, newRoundY-smoothPointer.lastAbsDownPt.Y) <= 10 {
 				smoothPointer.absClickState++
@@ -1371,13 +1522,28 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			clickState = smoothPointer.absClickState
 		case "drag-end":
 			smoothPointer.dragging = false
-			if smoothPointer.absClickState >= 1 {
+			smoothPointer.dragGen = 0
+			if smoothPointer.absClickGen == ownerGen && smoothPointer.absClickState >= 1 {
 				clickState = smoothPointer.absClickState
 			}
-		case "left", "right", "double":
+		default: // "left", "right", "double", or any unrecognized click value
+			if smoothPointer.dragging {
+				releasePrevDrag = true
+				prevDragPt = cursorPoint{X: math.Round(origX), Y: math.Round(origY)}
+			}
 			smoothPointer.dragging = false
+			smoothPointer.dragGen = 0
+			if smoothPointer.absClickGen == ownerGen {
+				smoothPointer.absClickState = 0
+				smoothPointer.lastAbsDownTime = time.Time{}
+				smoothPointer.lastAbsDownPt = cursorPoint{}
+			}
 		}
 		smoothPointer.mu.Unlock()
+
+		if releasePrevDrag {
+			_ = emitMouseEvent(prevDragPt, 2, 0, 1, 0, 0)
+		}
 
 		pt = cursorPoint{X: newRoundX, Y: newRoundY}
 		crossDisplay := pointsOnDifferentDisplays(liveCur, pt)
@@ -1448,7 +1614,7 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			}
 			clickTracker.mu.Lock()
 			dist := math.Hypot(pt.X-clickTracker.lastPt.X, pt.Y-clickTracker.lastPt.Y)
-			if clickTracker.lastBtn == "left" && now.Sub(clickTracker.lastTime) < 420*time.Millisecond && dist < 24 {
+			if clickTracker.sessionGen == ownerGen && clickTracker.lastBtn == "left" && now.Sub(clickTracker.lastTime) < 420*time.Millisecond && dist < 24 {
 				clickTracker.count++
 				if clickTracker.count > 3 {
 					clickTracker.count = 1
@@ -1460,6 +1626,7 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			clickTracker.lastTime = now
 			clickTracker.lastPt = pt
 			clickTracker.lastBtn = "left"
+			clickTracker.sessionGen = ownerGen
 			clickTracker.mu.Unlock()
 			if err := emitMouseEvent(pt, 1, 0, clickState, 0, 0); err != nil {
 				return err
@@ -1469,13 +1636,36 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		}
 
 	case "pointer-click":
+		pointerButtonMu.Lock()
+		defer pointerButtonMu.Unlock()
+		ownerGen := command.sessionGen
+		if ownerGen != 0 && !isInputSessionActive(ownerGen) {
+			return nil
+		}
 		smoothPointer.mu.Lock()
+		if smoothPointer.dragging && smoothPointer.dragGen > ownerGen {
+			smoothPointer.mu.Unlock()
+			return nil
+		}
+		wasDragging := smoothPointer.dragging
+		prevDragGen := smoothPointer.dragGen
+		prevDragPt := cursorPoint{X: math.Round(smoothPointer.curX), Y: math.Round(smoothPointer.curY)}
 		syncCursorFromOSLocked()
 		_, didSnap := snapCursorIntoLockedDisplayLocked()
 		lockedID := smoothPointer.lockedDisplayID
+		// If we'll release drag before moving/snapping, flush pending move with dragging=false so
+		// no Dragged(6) event can ever follow LeftMouseUp(2).
+		if wasDragging && didSnap {
+			smoothPointer.dragging = false
+		}
 		fPt, fType, fDX, fDY, flushed := flushPendingMoveLocked(bounds)
-		wasDragging := smoothPointer.dragging
 		smoothPointer.dragging = false
+		smoothPointer.dragGen = 0
+		if smoothPointer.absClickGen == ownerGen {
+			smoothPointer.absClickState = 0
+			smoothPointer.lastAbsDownTime = time.Time{}
+			smoothPointer.lastAbsDownPt = cursorPoint{}
+		}
 		pt := clampForPointerLocked(cursorPoint{X: smoothPointer.curX, Y: smoothPointer.curY}, bounds)
 		smoothPointer.curX = pt.X
 		smoothPointer.curY = pt.Y
@@ -1483,16 +1673,23 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		smoothPointer.scrollVelY = 0
 		smoothPointer.lastActive = time.Now()
 		smoothPointer.mu.Unlock()
+		if wasDragging {
+			if !didSnap && flushed {
+				_ = emitMouseEvent(fPt, fType, 0, 0, fDX, fDY)
+				flushed = false
+				prevDragPt = cursorPoint{X: math.Round(pt.X), Y: math.Round(pt.Y)}
+			}
+			_ = emitMouseEvent(prevDragPt, 2, 0, 1, 0, 0)
+			if command.Value == "left" && prevDragGen == ownerGen {
+				return nil
+			}
+		}
 		if didSnap {
 			warpCursorHard(pt, lockedID)
 			_ = emitMouseEvent(pt, 5, 0, 0, 0, 0)
 			time.Sleep(12 * time.Millisecond)
 		} else if flushed {
 			_ = emitMouseEvent(fPt, fType, 0, 0, fDX, fDY)
-		}
-		if wasDragging {
-			_ = emitMouseEvent(pt, 2, 0, 1, 0, 0)
-			return nil
 		}
 
 		pt = cursorPoint{X: math.Round(pt.X), Y: math.Round(pt.Y)}
@@ -1521,7 +1718,7 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		clickTracker.mu.Lock()
 		now := time.Now()
 		dist := math.Hypot(pt.X-clickTracker.lastPt.X, pt.Y-clickTracker.lastPt.Y)
-		if command.Value == "left" && clickTracker.lastBtn == "left" && now.Sub(clickTracker.lastTime) < 420*time.Millisecond && dist < 18 {
+		if clickTracker.sessionGen == ownerGen && command.Value == "left" && clickTracker.lastBtn == "left" && now.Sub(clickTracker.lastTime) < 420*time.Millisecond && dist < 18 {
 			clickTracker.count++
 			if clickTracker.count > 3 {
 				clickTracker.count = 1
@@ -1533,6 +1730,7 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 		clickTracker.lastTime = now
 		clickTracker.lastPt = pt
 		clickTracker.lastBtn = command.Value
+		clickTracker.sessionGen = ownerGen
 		clickTracker.mu.Unlock()
 
 		if err := emitMouseEvent(pt, downType, button, clickState, 0, 0); err != nil {
@@ -1563,12 +1761,27 @@ var macKeyCodes = map[string]uint16{
 }
 
 const (
-	cgFlagControl uint64 = 1 << 18
-	cgFlagCommand uint64 = 1 << 20
+	cgFlagControl     uint64 = 1 << 18
+	cgFlagCommand     uint64 = 1 << 20
+	cgFlagNumericPad  uint64 = 1 << 21
+	cgFlagHelp        uint64 = 1 << 22
+	cgFlagSecondaryFn uint64 = 1 << 23
+
+	cgNativeKeyClassMask uint64 = cgFlagNumericPad | cgFlagHelp | cgFlagSecondaryFn
 
 	macKeyControl uint16 = 59
 	macKeyCommand uint16 = 55
 )
+
+// mergeNativeKeyFlags preserves CoreGraphics key classification flags (e.g. maskNumericPad +
+// maskSecondaryFn on arrow/function/navigation keys) so overwriting CGEvent flags never breaks
+// macOS system hotkeys like Ctrl+Left/Right (Spaces) or Ctrl+Up (Mission Control).
+func mergeNativeKeyFlags(ev uintptr, explicitFlags uint64) uint64 {
+	if ev == 0 || quartz.getFlags == nil {
+		return explicitFlags
+	}
+	return explicitFlags | (quartz.getFlags(ev) & cgNativeKeyClassMask)
+}
 
 func postKey(name string) error {
 	return postKeyFlags(name, 0)
@@ -1597,7 +1810,7 @@ func postKeyFlags(name string, flags uint64) error {
 	if down == 0 {
 		return errors.New("无法创建键盘事件")
 	}
-	quartz.setFlags(down, flags)
+	quartz.setFlags(down, mergeNativeKeyFlags(down, flags))
 	quartz.post(0, down)
 	quartz.release(down)
 
@@ -1607,7 +1820,7 @@ func postKeyFlags(name string, flags uint64) error {
 	if up == 0 {
 		return errors.New("无法创建键盘释放事件")
 	}
-	quartz.setFlags(up, 0)
+	quartz.setFlags(up, mergeNativeKeyFlags(up, 0))
 	quartz.post(0, up)
 	quartz.release(up)
 

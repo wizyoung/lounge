@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,8 +26,10 @@ type Pairing struct {
 }
 
 type wsClient struct {
-	conn *websocket.Conn
-	send chan []byte
+	conn         *websocket.Conn
+	send         chan []byte
+	inputGen     uint64
+	ownsInputGen bool
 }
 
 type wsEnvelope struct {
@@ -87,6 +90,11 @@ func startRemote(controller *Controller, files fs.FS) (*RemoteServer, error) {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		ConnState: func(c net.Conn, st http.ConnState) {
+			if st == http.StateClosed && c != nil && c.RemoteAddr() != nil {
+				unbindTunnelAddrNow(c.RemoteAddr().String())
+			}
+		},
 	}
 
 	rs.unsub = controller.Subscribe(func(state State) {
@@ -115,6 +123,14 @@ func (rs *RemoteServer) UpdateToken(token string) {
 	rs.disconnectAll()
 }
 
+func (rs *RemoteServer) syncRemoteClientCount() {
+	rs.controller.UpdateRuntime(func(s *State) {
+		rs.mu.RLock()
+		s.RemoteClients = len(rs.clients)
+		rs.mu.RUnlock()
+	})
+}
+
 func (rs *RemoteServer) disconnectAll() {
 	rs.mu.Lock()
 	list := make([]*wsClient, 0, len(rs.clients))
@@ -122,13 +138,18 @@ func (rs *RemoteServer) disconnectAll() {
 		list = append(list, c)
 	}
 	rs.clients = make(map[*wsClient]struct{})
+	clearLockedPointerDisplay()
 	rs.mu.Unlock()
 
 	for _, c := range list {
+		if c.ownsInputGen {
+			unregisterInputSession(c.inputGen)
+		}
 		close(c.send)
 		_ = c.conn.Close()
+		releaseHeldPointerStateForSession(c.inputGen)
 	}
-	rs.controller.SetRemoteClients(0)
+	rs.syncRemoteClientCount()
 }
 
 func (rs *RemoteServer) Pairing() Pairing {
@@ -323,6 +344,11 @@ func (rs *RemoteServer) handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /api/command", func(w http.ResponseWriter, r *http.Request) {
+		tunnelGen, isTunnel := lookupInputSessionByTunnelAddr(r.RemoteAddr)
+		peerGen := uint64(0)
+		if !isTunnel {
+			peerGen = lookupInputSessionGenByPeer(r.RemoteAddr)
+		}
 		var command Command
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
 		decoder.DisallowUnknownFields()
@@ -333,6 +359,15 @@ func (rs *RemoteServer) handler() http.Handler {
 		if decoder.Decode(new(any)) != io.EOF {
 			http.Error(w, "无效的操作", http.StatusBadRequest)
 			return
+		}
+		if isTunnel {
+			if tunnelGen == 0 {
+				http.Error(w, "USB 会话已断开", http.StatusGone)
+				return
+			}
+			command.sessionGen = tunnelGen
+		} else {
+			command.sessionGen = peerGen
 		}
 		state, err := rs.controller.Send(command)
 		if err != nil {
@@ -465,16 +500,29 @@ func (rs *RemoteServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = tcp.SetNoDelay(true)
 	}
 
+	var myInputGen uint64
+	ownsInputGen := true
+	if tunnelGen, isTunnel := lookupInputSessionByTunnelAddr(r.RemoteAddr); isTunnel {
+		if tunnelGen == 0 {
+			_ = conn.Close()
+			return
+		}
+		myInputGen = tunnelGen
+		ownsInputGen = false
+	} else {
+		myInputGen = registerInputSession(r.RemoteAddr)
+	}
 	client := &wsClient{
-		conn: conn,
-		send: make(chan []byte, 64),
+		conn:         conn,
+		send:         make(chan []byte, 64),
+		inputGen:     myInputGen,
+		ownsInputGen: ownsInputGen,
 	}
 
 	rs.mu.Lock()
 	rs.clients[client] = struct{}{}
-	count := len(rs.clients)
 	rs.mu.Unlock()
-	rs.controller.SetRemoteClients(count)
+	rs.syncRemoteClientCount()
 
 	// Refresh live macOS volume & lock screen state on connect.
 	vol, muted := readSystemVolumeFresh()
@@ -493,11 +541,11 @@ func (rs *RemoteServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	// Push initial state and interaction immediately.
 	initialState := rs.controller.Snapshot()
 	if data, err := json.Marshal(wsEnvelope{Type: "state", State: &initialState}); err == nil {
-		client.send <- data
+		rs.sendToClient(client, data)
 	}
 	initialInteraction := rs.controller.Interaction()
 	if data, err := json.Marshal(wsEnvelope{Type: "interaction", Interaction: &initialInteraction}); err == nil {
-		client.send <- data
+		rs.sendToClient(client, data)
 	}
 
 	// Writer goroutine
@@ -526,18 +574,25 @@ func (rs *RemoteServer) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Reader loop
 	defer func() {
+		if ownsInputGen {
+			unregisterInputSession(myInputGen)
+		}
 		rs.mu.Lock()
 		if _, exists := rs.clients[client]; exists {
 			delete(rs.clients, client)
 			close(client.send)
+			if len(rs.clients) == 0 {
+				clearLockedPointerDisplay()
+			}
 		}
-		remaining := len(rs.clients)
 		rs.mu.Unlock()
-		if remaining == 0 {
-			clearLockedPointerDisplay()
+		// For USB-tunneled WS connections (ownsInputGen==false), usbDeviceSession owns the
+		// shared inputGen lifecycle so closing/reconnecting WS never interrupts active lrmuxPointer drags.
+		if ownsInputGen {
+			releaseHeldPointerStateForSession(myInputGen)
 		}
 		_ = conn.Close()
-		rs.controller.SetRemoteClients(remaining)
+		rs.syncRemoteClientCount()
 	}()
 
 	conn.SetReadLimit(65536)
@@ -559,24 +614,22 @@ func (rs *RemoteServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if msg.Move != nil {
-			_, _ = rs.controller.Send(Command{Kind: "pointer-move", DX: msg.Move[0], DY: msg.Move[1]})
+			_, _ = rs.controller.Send(Command{Kind: "pointer-move", DX: msg.Move[0], DY: msg.Move[1], sessionGen: myInputGen})
 			continue
 		}
 		if msg.Scroll != nil {
-			_, _ = rs.controller.Send(Command{Kind: "pointer-scroll", DX: msg.Scroll[0], DY: msg.Scroll[1]})
+			_, _ = rs.controller.Send(Command{Kind: "pointer-scroll", DX: msg.Scroll[0], DY: msg.Scroll[1], sessionGen: myInputGen})
 			continue
 		}
 		if msg.Type == "ping" {
 			if data, err := json.Marshal(wsEnvelope{Type: "pong"}); err == nil {
-				select {
-				case client.send <- data:
-				default:
-				}
+				rs.sendToClient(client, data)
 			}
 			continue
 		}
 		if msg.Type == "command" && msg.Command != nil {
 			cmd := *msg.Command
+			cmd.sessionGen = myInputGen
 			reqID := msg.RequestID
 			if isFastCommand(cmd.Kind) {
 				// Execute pointer/key commands immediately with zero overhead
@@ -595,11 +648,7 @@ func (rs *RemoteServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (rs *RemoteServer) sendError(client *wsClient, reqID, errMsg string) {
-	data, err := json.Marshal(wsEnvelope{Type: "error", Error: errMsg, RequestID: reqID})
-	if err != nil {
-		return
-	}
+func (rs *RemoteServer) sendToClient(client *wsClient, data []byte) {
 	rs.mu.RLock()
 	_, alive := rs.clients[client]
 	if alive {
@@ -609,6 +658,14 @@ func (rs *RemoteServer) sendError(client *wsClient, reqID, errMsg string) {
 		}
 	}
 	rs.mu.RUnlock()
+}
+
+func (rs *RemoteServer) sendError(client *wsClient, reqID, errMsg string) {
+	data, err := json.Marshal(wsEnvelope{Type: "error", Error: errMsg, RequestID: reqID})
+	if err != nil {
+		return
+	}
+	rs.sendToClient(client, data)
 }
 
 type scoredAddress struct {
@@ -641,11 +698,9 @@ func discoverPairingURLs(port, token string) []string {
 				continue
 			}
 			v4 := ip.To4()
+			// IsPrivate strictly allows RFC 1918 LAN addresses (10/8, 172.16/12, 192.168/16),
+			// automatically excluding CGNAT 100.64.0.0/10 (Tailscale) and RFC 2544 198.18.0.0/15 (Surge/Clash Fake-IP).
 			if v4 == nil || !v4.IsPrivate() || v4.IsLinkLocalUnicast() {
-				continue
-			}
-			// Skip CGNAT 100.64.0.0/10 (Tailscale/WireGuard)
-			if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
 				continue
 			}
 			ipStr := v4.String()
@@ -712,4 +767,202 @@ func isVirtualInterface(name string) bool {
 func writeJSON(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+// inputSessionRegistry assigns strictly monotonic session IDs to active WS and USB remote clients
+// and maps LAN peer IPs to their newest active session so stateless UDP pointer packets are
+// attributed to the right client on disconnect.
+type tunnelBinding struct {
+	gen   uint64
+	token uint64
+}
+
+var inputSessionRegistry struct {
+	mu              sync.Mutex
+	nextGen         uint64
+	nextTunnelToken uint64
+	allActive       map[uint64]string        // gen -> normalized peer IP ("" for non-IP transports like USB)
+	byPeer          map[string][]uint64      // normalized peer IP -> active gens oldest..newest
+	tunnelAddrs     map[string]tunnelBinding // exact local loopback host:port dialed by USB tunnel -> usb inputGen
+}
+
+func bindTunnelAddrToInputSession(localAddr string, gen uint64) uint64 {
+	if localAddr == "" || gen == 0 {
+		return 0
+	}
+	inputSessionRegistry.mu.Lock()
+	if inputSessionRegistry.tunnelAddrs == nil {
+		inputSessionRegistry.tunnelAddrs = make(map[string]tunnelBinding)
+	}
+	inputSessionRegistry.nextTunnelToken++
+	tok := inputSessionRegistry.nextTunnelToken
+	inputSessionRegistry.tunnelAddrs[localAddr] = tunnelBinding{gen: gen, token: tok}
+	inputSessionRegistry.mu.Unlock()
+	return tok
+}
+
+func unbindTunnelAddr(localAddr string, token uint64) {
+	if localAddr == "" {
+		return
+	}
+	// Production http.Server.ConnState removes this entry immediately on StateClosed.
+	// Keep a 35s (> ReadTimeout 30s) safety fallback keyed by unique binding token so a reused
+	// ephemeral port on the same USB session is never unbound by an older timer.
+	time.AfterFunc(35*time.Second, func() {
+		inputSessionRegistry.mu.Lock()
+		if cur, ok := inputSessionRegistry.tunnelAddrs[localAddr]; ok && (token == 0 || cur.token == token) {
+			delete(inputSessionRegistry.tunnelAddrs, localAddr)
+		}
+		inputSessionRegistry.mu.Unlock()
+	})
+}
+
+func unbindTunnelAddrNow(localAddr string) {
+	if localAddr == "" {
+		return
+	}
+	inputSessionRegistry.mu.Lock()
+	delete(inputSessionRegistry.tunnelAddrs, localAddr)
+	inputSessionRegistry.mu.Unlock()
+}
+
+func lookupInputSessionByTunnelAddr(remoteAddr string) (uint64, bool) {
+	if remoteAddr == "" {
+		return 0, false
+	}
+	inputSessionRegistry.mu.Lock()
+	binding, isTunnel := inputSessionRegistry.tunnelAddrs[remoteAddr]
+	gen := binding.gen
+	if isTunnel && gen != 0 {
+		if _, alive := inputSessionRegistry.allActive[gen]; !alive {
+			gen = 0
+		}
+	}
+	inputSessionRegistry.mu.Unlock()
+	return gen, isTunnel
+}
+
+func normalizePeerIP(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return addr.Unmap().String()
+	}
+	return ""
+}
+
+func nextInputSessionGen() uint64 {
+	inputSessionRegistry.mu.Lock()
+	inputSessionRegistry.nextGen++
+	gen := inputSessionRegistry.nextGen
+	inputSessionRegistry.mu.Unlock()
+	return gen
+}
+
+func registerInputSession(remoteAddr string) uint64 {
+	normIP := normalizePeerIP(remoteAddr)
+	inputSessionRegistry.mu.Lock()
+	inputSessionRegistry.nextGen++
+	gen := inputSessionRegistry.nextGen
+	if inputSessionRegistry.allActive == nil {
+		inputSessionRegistry.allActive = make(map[uint64]string)
+	}
+	inputSessionRegistry.allActive[gen] = normIP
+	if normIP != "" {
+		if inputSessionRegistry.byPeer == nil {
+			inputSessionRegistry.byPeer = make(map[string][]uint64)
+		}
+		inputSessionRegistry.byPeer[normIP] = append(inputSessionRegistry.byPeer[normIP], gen)
+	}
+	inputSessionRegistry.mu.Unlock()
+	return gen
+}
+
+func unregisterInputSession(gen uint64) int {
+	if gen == 0 {
+		return activeInputSessionCount()
+	}
+	inputSessionRegistry.mu.Lock()
+	if normIP, ok := inputSessionRegistry.allActive[gen]; ok {
+		delete(inputSessionRegistry.allActive, gen)
+		if normIP != "" {
+			gens := inputSessionRegistry.byPeer[normIP]
+			for i, g := range gens {
+				if g == gen {
+					gens = append(gens[:i], gens[i+1:]...)
+					break
+				}
+			}
+			if len(gens) == 0 {
+				delete(inputSessionRegistry.byPeer, normIP)
+			} else {
+				inputSessionRegistry.byPeer[normIP] = gens
+			}
+		}
+	}
+	remaining := len(inputSessionRegistry.allActive)
+	inputSessionRegistry.mu.Unlock()
+	return remaining
+}
+
+func isInputSessionActive(gen uint64) bool {
+	if gen == 0 {
+		return false
+	}
+	inputSessionRegistry.mu.Lock()
+	_, ok := inputSessionRegistry.allActive[gen]
+	inputSessionRegistry.mu.Unlock()
+	return ok
+}
+
+// isNewerSessionFromSamePeer returns true when candidateGen is a newer active session
+// sharing the exact same non-empty remote IP as ownerGen (e.g., same phone reconnecting
+// over Wi-Fi while a UDP drag-end arrives during the brief WS overlap).
+func isNewerSessionFromSamePeer(ownerGen, candidateGen uint64) bool {
+	if ownerGen == 0 || candidateGen <= ownerGen {
+		return false
+	}
+	inputSessionRegistry.mu.Lock()
+	defer inputSessionRegistry.mu.Unlock()
+	ownerIP, ok1 := inputSessionRegistry.allActive[ownerGen]
+	candIP, ok2 := inputSessionRegistry.allActive[candidateGen]
+	return ok1 && ok2 && ownerIP != "" && ownerIP == candIP
+}
+
+func activeInputSessionCount() int {
+	inputSessionRegistry.mu.Lock()
+	n := len(inputSessionRegistry.allActive)
+	inputSessionRegistry.mu.Unlock()
+	return n
+}
+
+func lookupInputSessionGenByPeer(peerAddr string) uint64 {
+	normIP := normalizePeerIP(peerAddr)
+	if normIP == "" {
+		return 0
+	}
+	inputSessionRegistry.mu.Lock()
+	defer inputSessionRegistry.mu.Unlock()
+	if gens := inputSessionRegistry.byPeer[normIP]; len(gens) > 0 {
+		return gens[len(gens)-1]
+	}
+	return 0
+}
+
+// shouldReleaseOnDisconnect returns true iff state owned by ownerGen should be cleaned up
+// when sessionGen disconnects. sessionGen==0 forces unconditional cleanup; otherwise only
+// exact ownership matches (or unattributed ownerGen==0 once zero active sessions remain).
+func shouldReleaseOnDisconnect(ownerGen, sessionGen uint64) bool {
+	if sessionGen == 0 {
+		return true
+	}
+	if ownerGen == sessionGen {
+		return true
+	}
+	return ownerGen == 0 && activeInputSessionCount() == 0
 }

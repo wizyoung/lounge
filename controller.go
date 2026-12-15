@@ -101,14 +101,15 @@ func screenSharingPortReady() bool {
 
 // Command is an action issued by either the TV UI, keyboard shortcut, tray menu, or phone remote.
 type Command struct {
-	Kind   string  `json:"kind"`
-	Value  string  `json:"value"`
-	DX     float64 `json:"dx,omitempty"`
-	DY     float64 `json:"dy,omitempty"`
-	Target string  `json:"target,omitempty"`
-	Submit bool    `json:"submit,omitempty"`
-	Source *Source `json:"source,omitempty"`
-	Order  []string `json:"order,omitempty"`
+	Kind       string   `json:"kind"`
+	Value      string   `json:"value"`
+	DX         float64  `json:"dx,omitempty"`
+	DY         float64  `json:"dy,omitempty"`
+	Target     string   `json:"target,omitempty"`
+	Submit     bool     `json:"submit,omitempty"`
+	Source     *Source  `json:"source,omitempty"`
+	Order      []string `json:"order,omitempty"`
+	sessionGen uint64
 }
 
 // TextTarget describes the currently focused text input inside an external webpage.

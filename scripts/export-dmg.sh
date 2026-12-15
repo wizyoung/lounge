@@ -26,7 +26,7 @@ if [ -f "osd/LivingRoomOSD.swift" ]; then
 fi
 if [ -f "stream/LivingRoomStream.swift" ]; then
   echo "🎥 Compiling LivingRoomStream..."
-  swiftc -O -framework AppKit -framework AVFoundation -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics stream/LivingRoomStream.swift -o "${APP_SRC}/Contents/MacOS/LivingRoomStream"
+  swiftc -O -framework AppKit -framework AVFoundation -framework IOKit -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics stream/LivingRoomStream.swift -o "${APP_SRC}/Contents/MacOS/LivingRoomStream"
 fi
 if [ -f "p2p/LivingRoomP2P.swift" ]; then
   echo "📡 Compiling LivingRoomP2P..."

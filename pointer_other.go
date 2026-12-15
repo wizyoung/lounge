@@ -40,6 +40,8 @@ func setPointerSmoothMode(mode string) string { return normalizePointerSmoothMod
 
 func clearLockedPointerDisplay() {}
 
+func releaseHeldPointerStateForSession(uint64) {}
+
 func postPointer(Command, mygo.Rectangle) error {
 	return errors.New("触控板遥控仅在 macOS 上可用")
 }

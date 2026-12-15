@@ -17,7 +17,7 @@ fi
 # Compile the native macOS ScreenCaptureKit + VideoToolbox 60fps H.265 + AAC screen streaming helper
 if [ -f "stream/LivingRoomStream.swift" ]; then
   echo "🎥 Compiling native 60fps H.265 + AAC screen streamer..."
-  swiftc -O -framework AppKit -framework AVFoundation -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics stream/LivingRoomStream.swift -o "${APP_SRC}/Contents/MacOS/LivingRoomStream"
+  swiftc -O -framework AppKit -framework AVFoundation -framework IOKit -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics stream/LivingRoomStream.swift -o "${APP_SRC}/Contents/MacOS/LivingRoomStream"
 fi
 
 # Compile the native macOS Apple AWDL Peer-to-Peer (includePeerToPeer=true) bridge helper
