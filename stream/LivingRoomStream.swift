@@ -86,6 +86,65 @@ struct StreamParams {
 // MARK: - Beta Dynamic Virtual Display (CGVirtualDisplay, Process-Bound Zero-Ghost Lifecycle)
 
 private final class VirtualDisplayController {
+    private static let displayName = "Lounge Virtual Display"
+    private static let vendorID: UInt32 = 0x1337
+    private static let productID: UInt32 = 0x4C4F
+    private static let serialNum: UInt32 = 0x4C4F0001
+    // Keep maxPixels and sizeInMillimeters constant across launches and orientation changes so macOS
+    // deterministically derives one stable Display UUID and never accumulates duplicate ColorSync .icc files.
+    private static let fixedMaxPixels: UInt32 = 3840
+    private static let fixedSizeMillimeters = CGSize(width: 240, height: 240)
+
+    private struct Runtime {
+        typealias SetObjFn = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        typealias SetUIntFn = @convention(c) (AnyObject, Selector, UInt32) -> Void
+        typealias SetSizeFn = @convention(c) (AnyObject, Selector, CGSize) -> Void
+        typealias SetPointFn = @convention(c) (AnyObject, Selector, CGPoint) -> Void
+        typealias AllocRawFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
+        typealias InitDescRawFn = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> UnsafeMutableRawPointer?
+        typealias InitModeRawFn = @convention(c) (UnsafeMutableRawPointer, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer?
+        typealias ApplyFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        typealias GetUIntFn = @convention(c) (AnyObject, Selector) -> UInt32
+
+        let descCls: NSObject.Type
+        let dispCls: NSObject.Type
+        let settCls: NSObject.Type
+        let modeCls: NSObject.Type
+        let setObj: SetObjFn
+        let setUInt: SetUIntFn
+        let setSize: SetSizeFn
+        let setPoint: SetPointFn
+        let allocRaw: AllocRawFn
+        let initDescRaw: InitDescRawFn
+        let initModeRaw: InitModeRawFn
+        let applySett: ApplyFn
+        let getUInt: GetUIntFn
+
+        init?() {
+            guard let msgSend = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend"),
+                  let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
+                  let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type,
+                  let settCls = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
+                  let modeCls = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type else {
+                return nil
+            }
+            self.descCls = descCls
+            self.dispCls = dispCls
+            self.settCls = settCls
+            self.modeCls = modeCls
+            self.setObj = unsafeBitCast(msgSend, to: SetObjFn.self)
+            self.setUInt = unsafeBitCast(msgSend, to: SetUIntFn.self)
+            self.setSize = unsafeBitCast(msgSend, to: SetSizeFn.self)
+            self.setPoint = unsafeBitCast(msgSend, to: SetPointFn.self)
+            self.allocRaw = unsafeBitCast(msgSend, to: AllocRawFn.self)
+            self.initDescRaw = unsafeBitCast(msgSend, to: InitDescRawFn.self)
+            self.initModeRaw = unsafeBitCast(msgSend, to: InitModeRawFn.self)
+            self.applySett = unsafeBitCast(msgSend, to: ApplyFn.self)
+            self.getUInt = unsafeBitCast(msgSend, to: GetUIntFn.self)
+        }
+    }
+
+    private let opLock = NSLock()
     private let lock = NSLock()
     private let dispQueue = DispatchQueue(label: "livingroom.stream.virtualdisplay", qos: .userInteractive)
     private var displayObj: AnyObject?
@@ -133,92 +192,123 @@ private final class VirtualDisplayController {
         let (logicalW, logicalH) = Self.normalizedLogicalSize(width: requestedWidth, height: requestedHeight)
         let hiDPI = scale >= 2
 
-        let reuseID: CGDirectDisplayID? = lock.withLock {
-            if displayObj != nil, currentDisplayID != 0,
-               currentW == logicalW, currentH == logicalH, currentHiDPI == hiDPI {
-                let bounds = CGDisplayBounds(currentDisplayID)
-                if bounds.width >= 300 && bounds.height >= 300 {
-                    return currentDisplayID
+        return opLock.withLock {
+            guard let rt = Runtime() else { return nil }
+
+            let existing: (AnyObject, CGDirectDisplayID, Bool)? = lock.withLock {
+                guard let obj = displayObj, currentDisplayID != 0 else { return nil }
+                let same = currentW == logicalW && currentH == logicalH && currentHiDPI == hiDPI
+                return (obj, currentDisplayID, same)
+            }
+            if let (obj, did, same) = existing {
+                if same && isDisplayModeReady(did, logicalW: logicalW, logicalH: logicalH, hiDPI: hiDPI) {
+                    return did
+                }
+                // Update the live CGVirtualDisplay in-place when resizing or rotating so WindowServer keeps
+                // the same displayID & slot (zero duplicate UUID suffix, zero flicker, windows stay put).
+                if let appliedID = applySettings(rt: rt, vdisp: obj, logicalW: logicalW, logicalH: logicalH, hiDPI: hiDPI),
+                   appliedID == did,
+                   isDisplayModeReady(did, logicalW: logicalW, logicalH: logicalH, hiDPI: hiDPI) {
+                    lock.withLock {
+                        if displayObj === obj {
+                            currentW = logicalW
+                            currentH = logicalH
+                            currentHiDPI = hiDPI
+                        }
+                    }
+                    return did
                 }
             }
-            return nil
+
+            // Destroy any previous virtual display and wait for WindowServer removal before creating a fresh one.
+            teardownLocked()
+            waitForVirtualDisplaysOffline(excluding: 0, maxWaitSeconds: 0.75)
+
+            let created: (AnyObject, CGDirectDisplayID)? = autoreleasepool {
+                let desc = rt.descCls.init()
+                rt.setObj(desc, sel_registerName("setName:"), Self.displayName as NSString)
+                rt.setObj(desc, sel_registerName("setQueue:"), dispQueue)
+                rt.setUInt(desc, sel_registerName("setMaxPixelsWide:"), Self.fixedMaxPixels)
+                rt.setUInt(desc, sel_registerName("setMaxPixelsHigh:"), Self.fixedMaxPixels)
+                rt.setSize(desc, sel_registerName("setSizeInMillimeters:"), Self.fixedSizeMillimeters)
+                rt.setUInt(desc, sel_registerName("setVendorID:"), Self.vendorID)
+                rt.setUInt(desc, sel_registerName("setProductID:"), Self.productID)
+                rt.setUInt(desc, sel_registerName("setSerialNum:"), Self.serialNum)
+                rt.setPoint(desc, sel_registerName("setRedPrimary:"), CGPoint(x: 0.64, y: 0.33))
+                rt.setPoint(desc, sel_registerName("setGreenPrimary:"), CGPoint(x: 0.30, y: 0.60))
+                rt.setPoint(desc, sel_registerName("setBluePrimary:"), CGPoint(x: 0.15, y: 0.06))
+                rt.setPoint(desc, sel_registerName("setWhitePoint:"), CGPoint(x: 0.3127, y: 0.3290))
+
+                guard let rawDisp = rt.allocRaw(rt.dispCls, sel_registerName("alloc")),
+                      let initDisp = rt.initDescRaw(rawDisp, sel_registerName("initWithDescriptor:"), desc) else {
+                    return nil
+                }
+                // takeRetainedValue balances alloc/init +1 ownership so releasing displayObj destroys the display immediately!
+                let vdisp = Unmanaged<AnyObject>.fromOpaque(initDisp).takeRetainedValue()
+                guard let did = applySettings(rt: rt, vdisp: vdisp, logicalW: logicalW, logicalH: logicalH, hiDPI: hiDPI) else {
+                    return nil
+                }
+                return (vdisp, did)
+            }
+            guard let (vdisp, did) = created else { return nil }
+
+            lock.withLock {
+                displayObj = vdisp
+                currentDisplayID = did
+                currentW = logicalW
+                currentH = logicalH
+                currentHiDPI = hiDPI
+            }
+            return did
         }
-        if let reuseID {
-            return reuseID
+    }
+
+    func teardown() {
+        opLock.withLock {
+            teardownLocked()
         }
+    }
 
-        // Destroy any previous virtual display cleanly (balanced ARC release) before creating a fresh geometry
-        teardown()
-
-        guard let msgSend = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend"),
-              let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
-              let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type,
-              let settCls = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
-              let modeCls = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type else {
-            return nil
+    private func teardownLocked() {
+        let oldID: CGDirectDisplayID = autoreleasepool {
+            let (old, did): (AnyObject?, CGDirectDisplayID) = lock.withLock {
+                let o = displayObj
+                let d = currentDisplayID
+                displayObj = nil
+                currentDisplayID = 0
+                currentW = 0
+                currentH = 0
+                return (o, d)
+            }
+            withExtendedLifetime(old) {}
+            return did
         }
-
-        typealias SetObjFn = @convention(c) (AnyObject, Selector, AnyObject) -> Void
-        typealias SetUIntFn = @convention(c) (AnyObject, Selector, UInt32) -> Void
-        typealias SetSizeFn = @convention(c) (AnyObject, Selector, CGSize) -> Void
-        typealias SetPointFn = @convention(c) (AnyObject, Selector, CGPoint) -> Void
-        typealias AllocRawFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
-        typealias InitDescRawFn = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> UnsafeMutableRawPointer?
-        typealias InitModeRawFn = @convention(c) (UnsafeMutableRawPointer, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer?
-        typealias ApplyFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
-        typealias GetUIntFn = @convention(c) (AnyObject, Selector) -> UInt32
-
-        let setObj = unsafeBitCast(msgSend, to: SetObjFn.self)
-        let setUInt = unsafeBitCast(msgSend, to: SetUIntFn.self)
-        let setSize = unsafeBitCast(msgSend, to: SetSizeFn.self)
-        let setPoint = unsafeBitCast(msgSend, to: SetPointFn.self)
-        let allocRaw = unsafeBitCast(msgSend, to: AllocRawFn.self)
-        let initDescRaw = unsafeBitCast(msgSend, to: InitDescRawFn.self)
-        let initModeRaw = unsafeBitCast(msgSend, to: InitModeRawFn.self)
-        let applySett = unsafeBitCast(msgSend, to: ApplyFn.self)
-        let getUInt = unsafeBitCast(msgSend, to: GetUIntFn.self)
-
-        let maxPx = max(3840, max(logicalW, logicalH) * (hiDPI ? 2 : 1))
-        let desc = descCls.init()
-        setObj(desc, sel_registerName("setName:"), "Lounge Virtual Display" as NSString)
-        setObj(desc, sel_registerName("setQueue:"), dispQueue)
-        setUInt(desc, sel_registerName("setMaxPixelsWide:"), maxPx)
-        setUInt(desc, sel_registerName("setMaxPixelsHigh:"), maxPx)
-        setSize(desc, sel_registerName("setSizeInMillimeters:"), CGSize(width: Double(logicalW) * 0.16, height: Double(logicalH) * 0.16))
-        setUInt(desc, sel_registerName("setVendorID:"), 0x1337)
-        setUInt(desc, sel_registerName("setProductID:"), 0x4C4F)
-        setUInt(desc, sel_registerName("setSerialNum:"), UInt32(truncatingIfNeeded: getpid()))
-        setPoint(desc, sel_registerName("setRedPrimary:"), CGPoint(x: 0.64, y: 0.33))
-        setPoint(desc, sel_registerName("setGreenPrimary:"), CGPoint(x: 0.30, y: 0.60))
-        setPoint(desc, sel_registerName("setBluePrimary:"), CGPoint(x: 0.15, y: 0.06))
-        setPoint(desc, sel_registerName("setWhitePoint:"), CGPoint(x: 0.3127, y: 0.3290))
-
-        guard let rawDisp = allocRaw(dispCls, sel_registerName("alloc")),
-              let initDisp = initDescRaw(rawDisp, sel_registerName("initWithDescriptor:"), desc) else {
-            return nil
+        if oldID != 0 {
+            waitForDisplayOffline(oldID, maxWaitSeconds: 0.6)
         }
-        // takeRetainedValue balances alloc/init +1 ownership so releasing displayObj destroys the display immediately!
-        let vdisp = Unmanaged<AnyObject>.fromOpaque(initDisp).takeRetainedValue()
+    }
 
-        guard let rawMode = allocRaw(modeCls, sel_registerName("alloc")),
-              let initMode = initModeRaw(rawMode, sel_registerName("initWithWidth:height:refreshRate:"), logicalW, logicalH, 60.0) else {
-            return nil
+    private func applySettings(rt: Runtime, vdisp: AnyObject, logicalW: UInt32, logicalH: UInt32, hiDPI: Bool) -> CGDirectDisplayID? {
+        let appliedID: CGDirectDisplayID? = autoreleasepool {
+            guard let rawMode = rt.allocRaw(rt.modeCls, sel_registerName("alloc")),
+                  let initMode = rt.initModeRaw(rawMode, sel_registerName("initWithWidth:height:refreshRate:"), logicalW, logicalH, 60.0) else {
+                return nil
+            }
+            let mode = Unmanaged<AnyObject>.fromOpaque(initMode).takeRetainedValue()
+            let settings = rt.settCls.init()
+            rt.setUInt(settings, sel_registerName("setHiDPI:"), hiDPI ? 1 : 0)
+            rt.setObj(settings, sel_registerName("setModes:"), [mode] as NSArray)
+            guard rt.applySett(vdisp, sel_registerName("applySettings:"), settings) else {
+                return nil
+            }
+            let did = rt.getUInt(vdisp, sel_registerName("displayID"))
+            return did != 0 ? did : nil
         }
-        let mode = Unmanaged<AnyObject>.fromOpaque(initMode).takeRetainedValue()
+        guard let did = appliedID else { return nil }
 
-        let settings = settCls.init()
-        setUInt(settings, sel_registerName("setHiDPI:"), hiDPI ? 1 : 0)
-        setObj(settings, sel_registerName("setModes:"), [mode] as NSArray)
-        guard applySett(vdisp, sel_registerName("applySettings:"), settings) else {
-            return nil
-        }
-
-        let did = getUInt(vdisp, sel_registerName("displayID"))
-        guard did != 0 else { return nil }
-
-        // Wait for WindowServer to bring the virtual display online, then deterministically lock the 2x HiDPI mode!
+        // Wait for WindowServer to bring the virtual display online, then deterministically lock the target mode!
         // Without waiting for CGDisplayCopyAllDisplayModes to populate HiDPI modes, macOS intermittently boots
-        // virtual displays at 1x native pixel resolution (e.g. 1440x2704 @ 1x instead of 720x1352 @ 2x).
+        // virtual displays at 1x native pixel resolution (or restores a previously remembered WindowServer mode).
         for _ in 0..<25 {
             let b = CGDisplayBounds(did)
             if b.width >= 300 && b.height >= 300 {
@@ -227,94 +317,124 @@ private final class VirtualDisplayController {
             Thread.sleep(forTimeInterval: 0.04)
         }
 
-        if hiDPI {
-            let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-            for _ in 0..<25 {
-                let curBounds = CGDisplayBounds(did)
-                if let curMode = CGDisplayCopyDisplayMode(did),
-                   curMode.width == Int(logicalW),
-                   curMode.height == Int(logicalH),
-                   curMode.pixelWidth >= Int(logicalW * 2),
-                   Int(curBounds.width.rounded()) == Int(logicalW) {
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let expectedPxW = Int(logicalW) * (hiDPI ? 2 : 1)
+        let expectedPxH = Int(logicalH) * (hiDPI ? 2 : 1)
+        for _ in 0..<25 {
+            if isDisplayModeReady(did, logicalW: logicalW, logicalH: logicalH, hiDPI: hiDPI) {
+                break
+            }
+            if let allModes = CGDisplayCopyAllDisplayModes(did, opts) as? [CGDisplayMode],
+               let exactMode = allModes.first(where: {
+                   $0.width == Int(logicalW) && $0.height == Int(logicalH)
+                       && (hiDPI ? $0.pixelWidth == expectedPxW && $0.pixelHeight == expectedPxH : $0.pixelWidth == Int(logicalW) && $0.pixelHeight == Int(logicalH))
+                       && $0.isUsableForDesktopGUI()
+               }) ?? allModes.first(where: {
+                   $0.width == Int(logicalW) && $0.height == Int(logicalH)
+                       && (hiDPI ? $0.pixelWidth >= expectedPxW && $0.pixelHeight >= expectedPxH : $0.pixelWidth == Int(logicalW) && $0.pixelHeight == Int(logicalH))
+               }) {
+                var cfg: CGDisplayConfigRef?
+                if CGBeginDisplayConfiguration(&cfg) == .success {
+                    _ = CGConfigureDisplayWithDisplayMode(cfg, did, exactMode, nil)
+                    _ = CGCompleteDisplayConfiguration(cfg, .forSession)
+                }
+                Thread.sleep(forTimeInterval: 0.12)
+                if isDisplayModeReady(did, logicalW: logicalW, logicalH: logicalH, hiDPI: hiDPI) {
                     break
                 }
-                if let allModes = CGDisplayCopyAllDisplayModes(did, opts) as? [CGDisplayMode],
-                   let exactHiDPI = allModes.first(where: {
-                       $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth == Int(logicalW * 2) && $0.isUsableForDesktopGUI()
-                   }) ?? allModes.first(where: {
-                       $0.width == Int(logicalW) && $0.height == Int(logicalH) && $0.pixelWidth >= Int(logicalW * 2)
-                   }) {
-                    var cfg: CGDisplayConfigRef?
-                    if CGBeginDisplayConfiguration(&cfg) == .success {
-                        _ = CGConfigureDisplayWithDisplayMode(cfg, did, exactHiDPI, nil)
-                        _ = CGCompleteDisplayConfiguration(cfg, .forSession)
-                    }
-                    Thread.sleep(forTimeInterval: 0.12)
-                    let verifyBounds = CGDisplayBounds(did)
-                    if Int(verifyBounds.width.rounded()) == Int(logicalW) && Int(verifyBounds.height.rounded()) == Int(logicalH) {
-                        break
-                    }
-                } else {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
+            } else {
+                Thread.sleep(forTimeInterval: 0.05)
             }
         }
 
+        repositionAdjacentToRightmostPhysicalDisplay(did)
+        return did
+    }
+
+    private func isDisplayModeReady(_ did: CGDirectDisplayID, logicalW: UInt32, logicalH: UInt32, hiDPI: Bool) -> Bool {
+        let bounds = CGDisplayBounds(did)
+        guard Int(bounds.width.rounded()) == Int(logicalW),
+              Int(bounds.height.rounded()) == Int(logicalH),
+              let curMode = CGDisplayCopyDisplayMode(did),
+              curMode.width == Int(logicalW),
+              curMode.height == Int(logicalH) else {
+            return false
+        }
+        if hiDPI {
+            return curMode.pixelWidth >= Int(logicalW * 2) && curMode.pixelHeight >= Int(logicalH * 2)
+        }
+        return curMode.pixelWidth == Int(logicalW) && curMode.pixelHeight == Int(logicalH)
+    }
+
+    private func repositionAdjacentToRightmostPhysicalDisplay(_ did: CGDirectDisplayID) {
         // Place the virtual display cleanly adjacent to the rightmost physical display's right edge so ZERO
         // physical monitors overhang above or below it (prevents macOS ScreenCaptureKit's multi-monitor wedge
         // blackout/cropping bug where an overhanging external monitor cuts a black rectangle into the virtual display).
         var onlineIDs = [CGDirectDisplayID](repeating: 0, count: 16)
         var onlineCount: UInt32 = 0
-        if CGGetOnlineDisplayList(16, &onlineIDs, &onlineCount) == .success {
-            var rightmostBounds: CGRect? = nil
-            for i in 0..<Int(onlineCount) {
-                let otherID = onlineIDs[i]
-                if otherID == did { continue }
-                let ob = CGDisplayBounds(otherID)
-                guard ob.width > 10 && ob.height > 10 else { continue }
-                if let existing = rightmostBounds {
-                    if ob.maxX > existing.maxX {
-                        rightmostBounds = ob
-                    }
-                } else {
+        guard CGGetOnlineDisplayList(16, &onlineIDs, &onlineCount) == .success else { return }
+
+        var rightmostBounds: CGRect? = nil
+        for i in 0..<Int(onlineCount) {
+            let otherID = onlineIDs[i]
+            if otherID == did { continue }
+            let ob = CGDisplayBounds(otherID)
+            guard ob.width > 10 && ob.height > 10 else { continue }
+            if let existing = rightmostBounds {
+                if ob.maxX > existing.maxX {
                     rightmostBounds = ob
                 }
+            } else {
+                rightmostBounds = ob
             }
-            if let anchor = rightmostBounds {
-                let targetX = Int32(anchor.maxX.rounded())
-                let targetY = Int32(anchor.origin.y.rounded())
-                let curB = CGDisplayBounds(did)
-                if abs(curB.origin.x - CGFloat(targetX)) > 2 || abs(curB.origin.y - CGFloat(targetY)) > 2 {
-                    var posCfg: CGDisplayConfigRef?
-                    if CGBeginDisplayConfiguration(&posCfg) == .success {
-                        _ = CGConfigureDisplayOrigin(posCfg, did, targetX, targetY)
-                        _ = CGCompleteDisplayConfiguration(posCfg, .forSession)
-                        Thread.sleep(forTimeInterval: 0.18)
+        }
+        guard let anchor = rightmostBounds else { return }
+        let targetX = Int32(anchor.maxX.rounded())
+        let targetY = Int32(anchor.origin.y.rounded())
+        let curB = CGDisplayBounds(did)
+        if abs(curB.origin.x - CGFloat(targetX)) > 2 || abs(curB.origin.y - CGFloat(targetY)) > 2 {
+            var posCfg: CGDisplayConfigRef?
+            if CGBeginDisplayConfiguration(&posCfg) == .success {
+                _ = CGConfigureDisplayOrigin(posCfg, did, targetX, targetY)
+                _ = CGCompleteDisplayConfiguration(posCfg, .forSession)
+                Thread.sleep(forTimeInterval: 0.18)
+            }
+        }
+    }
+
+    private func waitForDisplayOffline(_ did: CGDirectDisplayID, maxWaitSeconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(maxWaitSeconds)
+        while Date() < deadline {
+            var onlineIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+            var onlineCount: UInt32 = 0
+            if CGGetOnlineDisplayList(16, &onlineIDs, &onlineCount) == .success {
+                if !onlineIDs[0..<Int(onlineCount)].contains(did) {
+                    return
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+    }
+
+    private func waitForVirtualDisplaysOffline(excluding keepID: CGDirectDisplayID, maxWaitSeconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(maxWaitSeconds)
+        while Date() < deadline {
+            var onlineIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+            var onlineCount: UInt32 = 0
+            var foundOther = false
+            if CGGetOnlineDisplayList(16, &onlineIDs, &onlineCount) == .success {
+                for i in 0..<Int(onlineCount) {
+                    let otherID = onlineIDs[i]
+                    if otherID == keepID { continue }
+                    if CGDisplayVendorNumber(otherID) == Self.vendorID && CGDisplayModelNumber(otherID) == Self.productID {
+                        foundOther = true
+                        break
                     }
                 }
             }
+            if !foundOther { return }
+            Thread.sleep(forTimeInterval: 0.03)
         }
-
-        lock.withLock {
-            displayObj = vdisp
-            currentDisplayID = did
-            currentW = logicalW
-            currentH = logicalH
-            currentHiDPI = hiDPI
-        }
-        return did
-    }
-
-    func teardown() {
-        let old: AnyObject? = lock.withLock {
-            let o = displayObj
-            displayObj = nil
-            currentDisplayID = 0
-            currentW = 0
-            currentH = 0
-            return o
-        }
-        _ = old // released immediately upon leaving scope
     }
 }
 
@@ -991,11 +1111,18 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
 
             var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            if virtualID != 0 && !content.displays.contains(where: { $0.displayID == virtualID }) {
+            let expectedBounds = virtualID != 0 ? CGDisplayBounds(virtualID) : .zero
+            let isVirtualDisplaySynced: ([SCDisplay]) -> Bool = { list in
+                guard virtualID != 0 else { return true }
+                guard let matched = list.first(where: { $0.displayID == virtualID }) else { return false }
+                return abs(matched.frame.width - expectedBounds.width) <= 2
+                    && abs(matched.frame.height - expectedBounds.height) <= 2
+            }
+            if !isVirtualDisplaySynced(content.displays) {
                 for _ in 0..<18 {
                     try? await Task.sleep(nanoseconds: 70_000_000)
                     content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                    if content.displays.contains(where: { $0.displayID == virtualID }) {
+                    if isVirtualDisplaySynced(content.displays) {
                         break
                     }
                 }
