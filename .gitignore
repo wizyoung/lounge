@@ -16,3 +16,4 @@ ios/LivingRoomRemote/LocalSigning.xcconfig
 osd/LivingRoomOSD
 stream/LivingRoomStream
 p2p/LivingRoomP2P
+.agents/
