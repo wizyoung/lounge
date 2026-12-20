@@ -17,3 +17,4 @@ osd/LivingRoomOSD
 stream/LivingRoomStream
 p2p/LivingRoomP2P
 .agents/
+scripts/autosign-ios.py
