@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -51,8 +52,14 @@ type desktop struct {
 	userAgentSuffix string
 
 	mu                 sync.Mutex
+	homeViewMu         sync.Mutex
 	displayMoveMu      sync.Mutex
 	displayChangeTimer *time.Timer
+	homeViewReady      bool
+	pendingModal       string
+	minimized          atomic.Bool
+	hiding             atomic.Bool
+	hideGen            atomic.Uint64
 	tabs               map[string]*siteTab
 	chromeTabs      map[string]*chromeTab
 	activeSource    string
@@ -67,7 +74,7 @@ type desktop struct {
 	quitting        bool
 	keepAwakeRel    func()
 	keepRunningRel  func()
-	leaveFSCh       chan struct{}
+	leaveFSWaiters  []chan struct{}
 	cachedBounds    mygo.Rectangle
 	lastTrayKey      string
 	lastVideoCur     float64
@@ -93,23 +100,246 @@ func newDesktop(controller *Controller) *desktop {
 	setLoungeTVRestoreHooks(
 		func() bool {
 			s := controller.Snapshot()
-			return !s.Hidden && s.Screen != "external"
+			return !d.isBackgroundSuppressed() && s.Screen != "external"
 		},
-		func() {
+		func(force bool) bool {
 			s := controller.Snapshot()
+			if s.HeadlessMode {
+				return false
+			}
+			if !force {
+				if d.isBackgroundSuppressed() || s.Screen == "external" {
+					return false
+				}
+				mygo.App.Focus()
+				return true
+			}
 			if s.Hidden {
-				_, _ = controller.Send(Command{Kind: "show"})
-				return
+				_, _ = controller.Send(Command{Kind: "wake"})
+				return true
+			}
+			if d.win != nil && !d.win.IsDestroyed() && d.win.IsMinimized() {
+				d.win.Restore()
+				d.minimized.Store(false)
 			}
 			mygo.App.Focus()
+			return true
 		},
 	)
 	return d
 }
 
+// isWindowNotOnScreen reports whether the TV window is currently hidden or minimized.
+// Unlike isBackgroundSuppressed, it returns false when a headless-mode user has temporarily
+// opened the Pairing/Settings/TV window on screen.
+func (d *desktop) isWindowNotOnScreen() bool {
+	if d.hiding.Load() || d.controller.Snapshot().Hidden || d.minimized.Load() {
+		return true
+	}
+	if d.win == nil || d.win.IsDestroyed() {
+		return true
+	}
+	return d.win.IsMinimized() || !d.win.IsVisible()
+}
+
+func (d *desktop) registerLeaveFSWaiter() chan struct{} {
+	ch := make(chan struct{})
+	d.mu.Lock()
+	d.leaveFSWaiters = append(d.leaveFSWaiters, ch)
+	d.mu.Unlock()
+	return ch
+}
+
+func (d *desktop) unregisterLeaveFSWaiter(target chan struct{}) {
+	d.mu.Lock()
+	for i, ch := range d.leaveFSWaiters {
+		if ch == target {
+			d.leaveFSWaiters = append(d.leaveFSWaiters[:i], d.leaveFSWaiters[i+1:]...)
+			break
+		}
+	}
+	d.mu.Unlock()
+}
+
+func (d *desktop) notifyLeaveFSWaiters() {
+	d.mu.Lock()
+	waiters := d.leaveFSWaiters
+	d.leaveFSWaiters = nil
+	d.mu.Unlock()
+	for _, ch := range waiters {
+		close(ch)
+	}
+}
+
+func (d *desktop) waitForLeaveFullScreen(timeout time.Duration) {
+	if d.win == nil || d.win.IsDestroyed() {
+		return
+	}
+	ch := d.registerLeaveFSWaiter()
+	defer d.unregisterLeaveFSWaiter(ch)
+	if !d.win.IsFullScreen() {
+		return
+	}
+	d.win.SetFullScreen(false)
+	select {
+	case <-ch:
+	case <-time.After(timeout):
+	}
+}
+
+// isBackgroundSuppressed reports whether background automation (display-change relocation,
+// automatic TV-restore hooks) must leave the window untouched.
+func (d *desktop) isBackgroundSuppressed() bool {
+	return d.controller.Snapshot().HeadlessMode || d.isWindowNotOnScreen()
+}
+
+func (d *desktop) consumePendingModal() string {
+	d.mu.Lock()
+	d.homeViewReady = true
+	pending := d.pendingModal
+	d.pendingModal = ""
+	d.mu.Unlock()
+	return pending
+}
+
+func (d *desktop) getHomeView() *mygo.WebView {
+	d.mu.Lock()
+	hv := d.homeView
+	d.mu.Unlock()
+	if hv == nil || hv.IsDestroyed() {
+		return nil
+	}
+	return hv
+}
+
+func (d *desktop) ensureHomeView(initialURL string) (*mygo.WebView, bool) {
+	d.homeViewMu.Lock()
+	defer d.homeViewMu.Unlock()
+	if hv := d.getHomeView(); hv != nil {
+		return hv, false
+	}
+	if d.win == nil || d.win.IsDestroyed() {
+		return nil, false
+	}
+	if initialURL == "" {
+		initialURL = "/"
+	}
+	hv, err := d.win.NewWebView(mygo.WebViewOptions{
+		URL:             initialURL,
+		BackgroundColor: "#07080d",
+	})
+	if err != nil {
+		return nil, false
+	}
+	d.mu.Lock()
+	d.homeView = hv
+	d.homeViewReady = false
+	d.mu.Unlock()
+
+	d.win.Invalidate()
+	return hv, true
+}
+
+func (d *desktop) syncActivationPolicy() {
+	d.syncActivationPolicyFor(d.controller.Snapshot())
+}
+
+func (d *desktop) syncActivationPolicyFor(state State) {
+	want := mygo.ActivationPolicyRegular
+	if state.HideDockIcon {
+		inFS := !state.Hidden && !d.minimized.Load() && d.win != nil && !d.win.IsDestroyed() &&
+			d.win.IsVisible() && !d.win.IsMinimized() && d.win.IsFullScreen()
+		if !inFS {
+			want = mygo.ActivationPolicyAccessory
+		}
+	}
+	if mygo.App.ActivationPolicy() != want {
+		mygo.App.SetActivationPolicy(want)
+		// mygo v0.9.1 activates the app when switching back to Regular policy;
+		// if the window is currently hidden, yield focus right back to the active app.
+		if want == mygo.ActivationPolicyRegular && state.Hidden {
+			mygo.App.Hide()
+		}
+	}
+}
+
+// openSetupWindowFor opens the lightweight Pairing QR or Settings modal in a normal non-fullscreen
+// window without disturbing macOS Spaces or disabling pure screen-control (headless) mode.
+// Serialized through Controller.Send("open-setup") under navMu.
+func (d *desktop) openSetupWindowFor(modal string, state State) {
+	if d.win == nil || d.win.IsDestroyed() {
+		return
+	}
+	d.mu.Lock()
+	wasSite := d.screen == "site"
+	d.mu.Unlock()
+	if wasSite {
+		d.leaveActiveSite(true)
+	}
+
+	initialURL := "/"
+	if modal != "" {
+		initialURL = "/?modal=" + url.QueryEscape(modal)
+	}
+	hv, created := d.ensureHomeView(initialURL)
+
+	d.mu.Lock()
+	d.screen = "home"
+	d.hudVisible = false
+	ready := d.homeViewReady
+	if modal != "" {
+		if ready && !created {
+			d.pendingModal = ""
+		} else {
+			d.pendingModal = modal
+		}
+	}
+	d.mu.Unlock()
+
+	if hv != nil && !created && ready && modal != "" {
+		_ = OpenModal.EmitPage(hv.Page(), modal)
+	}
+
+	if d.win.IsMinimized() {
+		d.win.Restore()
+		d.minimized.Store(false)
+	}
+	if mygo.App.IsHidden() {
+		mygo.App.Show()
+	}
+	d.syncActivationPolicyFor(state)
+	mygo.App.Focus()
+
+	if !d.win.IsVisible() {
+		target := d.preferredDisplay()
+		if state.HeadlessMode && state.DisplayID == 0 {
+			target = mygo.Screen.PrimaryDisplay()
+		}
+		d.win.Show()
+		d.placeWindowOnDisplay(target, false, false)
+	}
+	d.win.Invalidate()
+	d.win.Focus()
+	if hv != nil && !hv.IsDestroyed() {
+		hv.Focus()
+	}
+	d.syncKeepAwakeFor(state)
+	d.syncActivationPolicyFor(state)
+}
+
 func (d *desktop) start() {
 	d.syncDisplays()
+	initialSnap := d.controller.Snapshot()
+	startHidden := initialSnap.HeadlessMode
+	wantInitialFS := !startHidden && !initialSnap.HideDockIcon
+	d.mu.Lock()
+	d.wasFullScreen = wantInitialFS
+	d.mu.Unlock()
+
 	targetDisplay := d.preferredDisplay()
+	if startHidden && initialSnap.DisplayID == 0 {
+		targetDisplay = mygo.Screen.PrimaryDisplay()
+	}
 	inset := insetRectForDisplay(targetDisplay)
 
 	winOpts := mygo.WindowOptions{
@@ -122,38 +352,80 @@ func (d *desktop) start() {
 		MinHeight:       600,
 		BackgroundColor: "#07080d",
 		TitleBarStyle:   mygo.TitleBarDefault,
-		FullScreen:      targetDisplay.Primary,
+		Hidden:          startHidden,
+		FullScreen:      wantInitialFS && targetDisplay.Primary,
 		Content:         ui.View(d.render),
 	}
 
 	d.win = mygo.NewWindow(winOpts)
 
-	homeView, err := d.win.NewWebView(mygo.WebViewOptions{
-		URL:             "/",
-		BackgroundColor: "#07080d",
-	})
-	if err != nil {
-		panic(err)
+	// In pure screen-control (headless) mode, defer creating the TV home WKWebView until
+	// the user explicitly opens Pairing, Settings, or TV UI (saves ~120MB idle WebKit RAM).
+	if !startHidden {
+		if hv, _ := d.ensureHomeView("/"); hv == nil {
+			panic("failed to create home WebView")
+		}
 	}
-	d.homeView = homeView
 
 	d.refreshCachedBounds()
 	d.win.OnResize(func() { go d.refreshCachedBounds() })
 	d.win.OnMove(func() { go d.refreshCachedBounds() })
-	d.win.OnShow(func() {
+	d.win.OnMinimize(func() {
+		d.minimized.Store(true)
+		go func() {
+			d.releaseKeepAwake()
+			d.syncActivationPolicy()
+		}()
+	})
+	d.win.OnRestore(func() {
+		d.minimized.Store(false)
 		go func() {
 			d.refreshCachedBounds()
-			if d.controller.Snapshot().Hidden {
-				d.controller.UpdateRuntime(func(s *State) { s.Hidden = false })
+			d.syncKeepAwake()
+			d.syncActivationPolicy()
+		}()
+	})
+	d.win.OnHide(func() {
+		d.minimized.Store(false)
+	})
+	d.win.OnShow(func() {
+		gen := d.hideGen.Load()
+		go func() {
+			if d.hiding.Load() || d.hideGen.Load() != gen {
+				return
 			}
+			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() || d.win.IsMinimized() {
+				return
+			}
+			d.minimized.Store(false)
+			d.refreshCachedBounds()
+			if d.hideGen.Load() == gen && !d.hiding.Load() && d.controller.Snapshot().Hidden && d.win.IsVisible() && !d.win.IsMinimized() {
+				d.controller.UpdateRuntime(func(s *State) {
+					if d.hideGen.Load() == gen && !d.hiding.Load() {
+						s.Hidden = false
+					}
+				})
+			}
+			d.syncActivationPolicy()
 		}()
 	})
 
 	mygo.App.OnDidBecomeActive(func() {
-		if d.win != nil && !d.win.IsDestroyed() && d.win.IsVisible() {
+		gen := d.hideGen.Load()
+		if !d.hiding.Load() && d.win != nil && !d.win.IsDestroyed() && d.win.IsVisible() && !d.win.IsMinimized() && !d.minimized.Load() {
 			go func() {
+				if d.hiding.Load() || d.hideGen.Load() != gen {
+					return
+				}
+				if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() || d.win.IsMinimized() || d.minimized.Load() {
+					return
+				}
 				if d.controller.Snapshot().Hidden {
-					d.controller.UpdateRuntime(func(s *State) { s.Hidden = false })
+					d.controller.UpdateRuntime(func(s *State) {
+						if d.hideGen.Load() == gen && !d.hiding.Load() {
+							s.Hidden = false
+						}
+					})
 				}
 			}()
 		}
@@ -165,21 +437,17 @@ func (d *desktop) start() {
 			d.controller.UpdateRuntime(func(s *State) {
 				s.FullScreen = true
 			})
+			d.syncActivationPolicy()
 		}()
 	})
 	d.win.OnLeaveFullScreen(func() {
 		go func() {
 			d.refreshCachedBounds()
-			d.mu.Lock()
-			ch := d.leaveFSCh
-			d.leaveFSCh = nil
-			d.mu.Unlock()
-			if ch != nil {
-				close(ch)
-			}
+			d.notifyLeaveFSWaiters()
 			d.controller.UpdateRuntime(func(s *State) {
 				s.FullScreen = false
 			})
+			d.syncActivationPolicy()
 		}()
 	})
 
@@ -196,7 +464,14 @@ func (d *desktop) start() {
 
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		go func() {
-			if d.controller.Snapshot().Hidden || !hasVisibleWindows {
+			snap := d.controller.Snapshot()
+			if snap.HeadlessMode {
+				if snap.Hidden || !hasVisibleWindows {
+					_, _ = d.controller.Send(Command{Kind: "open-setup", Value: "settings"})
+				}
+				return
+			}
+			if snap.Hidden || !hasVisibleWindows {
 				_, _ = d.controller.Send(Command{Kind: "wake"})
 			}
 		}()
@@ -234,7 +509,7 @@ func (d *desktop) start() {
 				d.displayChangeTimer.Stop()
 			}
 			d.displayChangeTimer = time.AfterFunc(650*time.Millisecond, func() {
-				if !d.controller.Snapshot().Hidden {
+				if !d.isBackgroundSuppressed() {
 					d.ensureOnTargetDisplay()
 				}
 			})
@@ -244,6 +519,7 @@ func (d *desktop) start() {
 
 	d.setupAppMenu()
 	d.setupTray()
+	d.syncActivationPolicyFor(initialSnap)
 	// Prevent macOS App Nap from throttling our pointer loop when Chrome is in front.
 	keepRunRel := mygo.Power.KeepRunning("Living Room Remote Control")
 	d.mu.Lock()
@@ -252,10 +528,10 @@ func (d *desktop) start() {
 	d.syncKeepAwake()
 
 	d.controller.Subscribe(func(state State) {
-		if d.homeView != nil && !d.homeView.IsDestroyed() {
-			_ = StateChanged.EmitPage(d.homeView.Page(), state)
+		if hv := d.getHomeView(); hv != nil {
+			_ = StateChanged.EmitPage(hv.Page(), state)
 		}
-		trayKey := fmt.Sprintf("%v|%s|%d|%d", state.Hidden, state.Screen, state.DisplayID, len(state.Displays))
+		trayKey := fmt.Sprintf("%v|%v|%v|%s|%d|%d", state.Hidden, state.HeadlessMode, state.HideDockIcon, state.Screen, state.DisplayID, len(state.Displays))
 		d.mu.Lock()
 		changed := trayKey != d.lastTrayKey
 		if changed {
@@ -275,10 +551,15 @@ func (d *desktop) start() {
 	// Secondary / HDMI displays (e.g. negative-Y external TVs) must be placed cleanly inside WorkArea
 	// after the window is ordered on screen before entering macOS FullScreen, otherwise AppKit's
 	// constrainFrameRect:toScreen: clamps the window back onto the Mac's primary built-in screen.
-	if !targetDisplay.Primary {
+	if startHidden && !initialSnap.HideDockIcon {
+		// In headless mode with Dock visible, yield startup activation back to the user's active app.
+		mygo.App.Hide()
+	} else if !startHidden && !targetDisplay.Primary {
 		go func() {
 			time.Sleep(120 * time.Millisecond)
-			d.placeWindowOnDisplay(targetDisplay, true)
+			if !d.isBackgroundSuppressed() {
+				d.placeWindowOnDisplay(targetDisplay, wantInitialFS, true)
+			}
 		}()
 	}
 }
@@ -324,6 +605,7 @@ func (d *desktop) render(c *ui.Context) {
 	d.mu.Lock()
 	screen := d.screen
 	activeID := d.activeSource
+	hv := d.homeView
 	var activeTab *siteTab
 	if screen == "site" {
 		activeTab = d.tabs[activeID]
@@ -343,8 +625,8 @@ func (d *desktop) render(c *ui.Context) {
 		Children(func() {
 			if screen == "site" && activeTab != nil && activeTab.view != nil && !activeTab.view.IsDestroyed() {
 				ui.WebView(c, activeTab.view).Fill().Grow(1)
-			} else if d.homeView != nil && !d.homeView.IsDestroyed() {
-				ui.WebView(c, d.homeView).Fill().Grow(1)
+			} else if hv != nil && !hv.IsDestroyed() {
+				ui.WebView(c, hv).Fill().Grow(1)
 			}
 		})
 
@@ -655,8 +937,14 @@ func (d *desktop) buildTrayMenu() *mygo.Menu {
 	toggleLabel := "退到后台（暂停并隐藏）"
 	toggleKind := "hide"
 	if snap.Hidden {
-		toggleLabel = "唤起 Lounge"
+		if snap.HeadlessMode {
+			toggleLabel = "临时打开电视界面"
+		} else {
+			toggleLabel = "唤起 Lounge"
+		}
 		toggleKind = "wake"
+	} else if snap.HeadlessMode {
+		toggleLabel = "隐藏窗口到菜单栏"
 	}
 
 	items := []*mygo.MenuItem{
@@ -665,20 +953,59 @@ func (d *desktop) buildTrayMenu() *mygo.Menu {
 			Click: func(*mygo.MenuItem, *mygo.Window) { go d.controller.Send(Command{Kind: toggleKind}) },
 		},
 		{
-			Label:       "返回首页",
-			Accelerator: "CmdOrCtrl+Shift+H",
-			Click:       func(*mygo.MenuItem, *mygo.Window) { go d.controller.Send(Command{Kind: "home"}) },
+			Label: "显示配对二维码",
+			Click: func(*mygo.MenuItem, *mygo.Window) { go d.controller.Send(Command{Kind: "open-setup", Value: "pair"}) },
+		},
+		{
+			Label: "设置与权限自检",
+			Click: func(*mygo.MenuItem, *mygo.Window) { go d.controller.Send(Command{Kind: "open-setup", Value: "settings"}) },
 		},
 	}
 
-	if snap.Screen == "site" {
+	if !snap.HeadlessMode || !snap.Hidden {
+		items = append(items, &mygo.MenuItem{
+			Label:       "返回首页",
+			Accelerator: "CmdOrCtrl+Shift+H",
+			Click:       func(*mygo.MenuItem, *mygo.Window) { go d.controller.Send(Command{Kind: "home"}) },
+		})
+	}
+
+	if snap.Screen == "site" && !snap.Hidden {
 		items = append(items, &mygo.MenuItem{
 			Label: "播放 / 暂停",
 			Click: func(*mygo.MenuItem, *mygo.Window) { go d.controller.Send(Command{Kind: "play"}) },
 		})
 	}
 
-	if len(snap.Displays) > 1 {
+	items = append(items,
+		mygo.Separator(),
+		&mygo.MenuItem{
+			Type:    mygo.MenuItemCheckbox,
+			Label:   "纯控屏模式（隐藏电视界面）",
+			Checked: snap.HeadlessMode,
+			Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+				val := "false"
+				if item.IsChecked() {
+					val = "true"
+				}
+				go d.controller.Send(Command{Kind: "headless-mode", Value: val})
+			},
+		},
+		&mygo.MenuItem{
+			Type:    mygo.MenuItemCheckbox,
+			Label:   "隐藏 Dock 图标（仅菜单栏）",
+			Checked: snap.HideDockIcon,
+			Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+				val := "false"
+				if item.IsChecked() {
+					val = "true"
+				}
+				go d.controller.Send(Command{Kind: "hide-dock", Value: val})
+			},
+		},
+	)
+
+	if !snap.HeadlessMode && len(snap.Displays) > 1 {
 		dispItems := make([]*mygo.MenuItem, 0, len(snap.Displays)+1)
 		dispItems = append(dispItems, &mygo.MenuItem{
 			Label: "自动选择外接电视",
@@ -719,9 +1046,12 @@ func (d *desktop) executeFast(cmd Command, state State) error {
 	switch cmd.Kind {
 	case "pointer-start", "pointer-move", "pointer-abs", "pointer-click", "pointer-scroll", "pointer-scroll-end", "pointer-drag-start", "pointer-drag-end", "pointer-lock-display", "pointer-summon-dock":
 		if cmd.Kind == "pointer-start" {
-			// Only activate Living Room when it's in the foreground (never steal focus when hidden or in Chrome).
-			if !state.Hidden && state.Screen != "external" && !mygo.App.IsActive() {
-				mygo.App.Focus()
+			// Only activate Living Room when it's visibly in the foreground (never un-minimize or steal focus
+			// when hidden, minimized, in pure screen-control mode, or in Chrome).
+			if !state.Hidden && !state.HeadlessMode && !d.hiding.Load() && !d.minimized.Load() && state.Screen != "external" && !mygo.App.IsActive() {
+				if d.win != nil && !d.win.IsDestroyed() && d.win.IsVisible() && !d.win.IsMinimized() {
+					mygo.App.Focus()
+				}
 			}
 			d.refreshCachedBounds()
 		}
@@ -1037,38 +1367,66 @@ func (d *desktop) execute(cmd Command, state State) error {
 		d.screen = "home"
 		d.hudVisible = false
 		d.mu.Unlock()
+		if state.HeadlessMode && state.Hidden {
+			d.syncKeepAwakeFor(state)
+			return nil
+		}
+		hv, _ := d.ensureHomeView("/")
 		if wasHidden {
-			d.wakeFromBackground()
+			d.wakeFromBackgroundFor(state)
 			if d.win != nil && !d.win.IsDestroyed() {
 				d.win.Invalidate()
 			}
-			if d.homeView != nil && !d.homeView.IsDestroyed() {
-				d.homeView.Focus()
+			if hv != nil && !hv.IsDestroyed() {
+				hv.Focus()
 			}
 		} else {
+			if d.win != nil && !d.win.IsDestroyed() && d.win.IsMinimized() {
+				d.win.Restore()
+				d.minimized.Store(false)
+			}
 			if d.win != nil && !d.win.IsDestroyed() {
 				d.win.Invalidate()
 			}
-			if d.homeView != nil && !d.homeView.IsDestroyed() {
-				d.homeView.Focus()
+			if hv != nil && !hv.IsDestroyed() {
+				hv.Focus()
 			}
 			// ONLY invoke cross-Space window activation when Living Room is NOT already frontmost on screen.
 			// Calling Show/Focus/activateIgnoringOtherApps on an already-active FullScreen window causes
 			// macOS Spaces to flash to the desktop and back!
 			if !isOwnMainWindowOnScreen() || !mygo.App.IsActive() {
 				d.bringLivingRoomToFront()
-				if d.homeView != nil && !d.homeView.IsDestroyed() {
-					d.homeView.Focus()
+				if hv != nil && !hv.IsDestroyed() {
+					hv.Focus()
 				}
 			}
 		}
-		d.syncKeepAwake()
+		d.syncKeepAwakeFor(state)
 
 	case "hide":
-		d.hideToBackground()
+		d.hideToBackgroundFor(state)
 
 	case "wake":
-		d.wakeFromBackground()
+		d.wakeFromBackgroundFor(state)
+
+	case "open-setup":
+		d.openSetupWindowFor(cmd.Value, state)
+
+	case "headless-mode":
+		if state.HeadlessMode && cmd.Target != "keep-window" {
+			d.hideToBackgroundFor(state)
+		} else {
+			if state.HeadlessMode && d.win != nil && !d.win.IsDestroyed() && d.win.IsFullScreen() {
+				d.mu.Lock()
+				d.wasFullScreen = false
+				d.mu.Unlock()
+				d.win.SetFullScreen(false)
+			}
+			d.syncActivationPolicyFor(state)
+		}
+
+	case "hide-dock":
+		d.syncActivationPolicyFor(state)
 
 	case "quit":
 		d.mu.Lock()
@@ -1114,7 +1472,7 @@ func (d *desktop) execute(cmd Command, state State) error {
 		go d.controller.Send(Command{Kind: "home"})
 
 	case "fullscreen":
-		if state.Screen == "external" || state.Hidden {
+		if state.Hidden || d.isWindowNotOnScreen() || !isOwnMainWindowOnScreen() || (state.Screen == "external" && !mygo.App.IsActive()) {
 			return postKeyFlags("f", cgFlagControl|cgFlagCommand)
 		}
 		if d.win != nil && !d.win.IsDestroyed() {
@@ -1122,7 +1480,7 @@ func (d *desktop) execute(cmd Command, state State) error {
 		}
 
 	case "exit-fullscreen":
-		if state.Screen == "external" || state.Hidden {
+		if state.Hidden || d.isWindowNotOnScreen() || !isOwnMainWindowOnScreen() || (state.Screen == "external" && !mygo.App.IsActive()) {
 			_ = postKey("escape")
 			d.controller.UpdateRuntime(func(s *State) { s.InVideoFullscreen = false })
 			return nil
@@ -1249,7 +1607,7 @@ func (d *desktop) execute(cmd Command, state State) error {
 		d.moveToDisplay(id)
 
 	case "keep-awake":
-		d.syncKeepAwake()
+		d.syncKeepAwakeFor(state)
 
 	case "lock-screen":
 		lockMacScreenNow()
@@ -1477,15 +1835,17 @@ func (d *desktop) closeTab(sourceID string) {
 			if wasExternalActive || switchedSpace {
 				// Wait for macOS fullscreen Space-close animation (~800ms) so activating Living Room isn't ignored.
 				time.Sleep(850 * time.Millisecond)
-				if !d.controller.Snapshot().Hidden {
+				if !d.isBackgroundSuppressed() {
 					if d.win != nil && !d.win.IsDestroyed() {
 						d.win.Invalidate()
 					}
 					if !isOwnMainWindowOnScreen() || !mygo.App.IsActive() {
 						d.bringLivingRoomToFront()
 					}
-					if wasExternalActive && d.homeView != nil && !d.homeView.IsDestroyed() {
-						d.homeView.Focus()
+					if wasExternalActive {
+						if hv := d.getHomeView(); hv != nil {
+							hv.Focus()
+						}
 					}
 				}
 			}
@@ -1513,8 +1873,10 @@ func (d *desktop) closeTab(sourceID string) {
 	if d.win != nil && !d.win.IsDestroyed() {
 		d.win.Invalidate()
 	}
-	if wasActive && d.homeView != nil && !d.homeView.IsDestroyed() {
-		d.homeView.Focus()
+	if wasActive && !d.controller.Snapshot().Hidden {
+		if hv, _ := d.ensureHomeView("/"); hv != nil && !hv.IsDestroyed() {
+			hv.Focus()
+		}
 	}
 	d.publishTabList()
 
@@ -1554,6 +1916,14 @@ func (d *desktop) leaveActiveSite(pause bool) bool {
 }
 
 func (d *desktop) hideToBackground() {
+	d.hideToBackgroundFor(d.controller.Snapshot())
+}
+
+func (d *desktop) hideToBackgroundFor(state State) {
+	d.hiding.Store(true)
+	d.hideGen.Add(1)
+	defer d.hiding.Store(false)
+
 	d.mu.Lock()
 	inExternal := d.screen == "external"
 	d.mu.Unlock()
@@ -1570,62 +1940,87 @@ func (d *desktop) hideToBackground() {
 	d.mu.Unlock()
 
 	if d.win == nil || d.win.IsDestroyed() {
+		d.syncActivationPolicyFor(state)
 		return
 	}
 	wasFS := d.win.IsFullScreen()
 	d.mu.Lock()
-	d.wasFullScreen = wasFS
+	if state.HeadlessMode {
+		d.wasFullScreen = false
+	} else {
+		d.wasFullScreen = wasFS
+	}
 	d.mu.Unlock()
 
 	if wasFS {
-		ch := make(chan struct{})
-		d.mu.Lock()
-		d.leaveFSCh = ch
-		d.mu.Unlock()
-
-		d.win.SetFullScreen(false)
-		select {
-		case <-ch:
-		case <-time.After(850 * time.Millisecond):
-		}
+		d.waitForLeaveFullScreen(850 * time.Millisecond)
 	}
 
+	d.minimized.Store(false)
 	d.win.Hide()
-	mygo.App.Hide()
+	if !state.HideDockIcon {
+		mygo.App.Hide()
+	}
+	d.syncActivationPolicyFor(state)
 }
 
 func (d *desktop) wakeIfHidden() {
-	if d.controller.Snapshot().Hidden {
-		d.wakeFromBackground()
+	snap := d.controller.Snapshot()
+	if snap.Hidden {
+		snap.Hidden = false
+		d.wakeFromBackgroundFor(snap)
 	}
 }
 
 func (d *desktop) wakeFromBackground() {
+	d.wakeFromBackgroundFor(d.controller.Snapshot())
+}
+
+func (d *desktop) wakeFromBackgroundFor(state State) {
 	if d.win == nil || d.win.IsDestroyed() {
 		return
 	}
-	if mygo.App.IsHidden() {
-		mygo.App.Show()
-	}
-	mygo.App.Focus()
-
 	d.mu.Lock()
 	wantFS := d.wasFullScreen
 	screen := d.screen
 	activeTab := d.tabs[d.activeSource]
 	d.mu.Unlock()
 
+	if state.HeadlessMode || state.HideDockIcon {
+		wantFS = false
+	}
+	if screen != "site" {
+		_, _ = d.ensureHomeView("/")
+	}
+
+	if d.win.IsMinimized() {
+		d.win.Restore()
+		d.minimized.Store(false)
+	}
+	if mygo.App.IsHidden() {
+		mygo.App.Show()
+	}
+	if !wantFS {
+		d.syncActivationPolicyFor(state)
+	}
+	mygo.App.Focus()
+
+	target := d.preferredDisplay()
+	if state.HeadlessMode && state.DisplayID == 0 {
+		target = mygo.Screen.PrimaryDisplay()
+	}
 	if !d.win.IsVisible() {
 		d.win.Show()
 	}
-	d.placeWindowOnDisplay(d.preferredDisplay(), wantFS)
+	d.placeWindowOnDisplay(target, wantFS, false)
 	d.win.Focus()
 	if screen == "site" && activeTab != nil && activeTab.view != nil && !activeTab.view.IsDestroyed() {
 		activeTab.view.Focus()
-	} else if d.homeView != nil && !d.homeView.IsDestroyed() {
-		d.homeView.Focus()
+	} else if hv := d.getHomeView(); hv != nil {
+		hv.Focus()
 	}
-	d.syncKeepAwake()
+	d.syncKeepAwakeFor(state)
+	d.syncActivationPolicyFor(state)
 }
 
 func rectCenterInside(r, outer mygo.Rectangle) bool {
@@ -1680,16 +2075,19 @@ func (d *desktop) preferredDisplay() mygo.Display {
 	return target
 }
 
-func (d *desktop) placeWindowOnDisplay(target mygo.Display, enterFS bool) {
+func (d *desktop) placeWindowOnDisplay(target mygo.Display, enterFS bool, abortIfSuppressed bool) {
 	d.displayMoveMu.Lock()
 	defer d.displayMoveMu.Unlock()
 
 	if d.win == nil || d.win.IsDestroyed() || target.Bounds.Width <= 0 || target.Bounds.Height <= 0 {
 		return
 	}
+	if abortIfSuppressed && d.isBackgroundSuppressed() {
+		return
+	}
 
 	if rectCenterInside(d.win.Bounds(), target.Bounds) {
-		if enterFS && !d.win.IsFullScreen() {
+		if enterFS && !d.win.IsFullScreen() && !(abortIfSuppressed && d.isBackgroundSuppressed()) {
 			d.win.SetFullScreen(true)
 		}
 		d.refreshCachedBounds()
@@ -1697,22 +2095,24 @@ func (d *desktop) placeWindowOnDisplay(target mygo.Display, enterFS bool) {
 	}
 
 	if d.win.IsFullScreen() {
-		ch := make(chan struct{})
-		d.mu.Lock()
-		d.leaveFSCh = ch
-		d.mu.Unlock()
-		d.win.SetFullScreen(false)
-		select {
-		case <-ch:
-		case <-time.After(950 * time.Millisecond):
-		}
+		d.waitForLeaveFullScreen(950 * time.Millisecond)
 		time.Sleep(100 * time.Millisecond)
+		if d.win == nil || d.win.IsDestroyed() || (abortIfSuppressed && d.isBackgroundSuppressed()) {
+			return
+		}
 	}
 
 	inset := insetRectForDisplay(target)
 	d.win.SetBounds(inset)
+	if abortIfSuppressed && d.isBackgroundSuppressed() {
+		return
+	}
 	d.win.Show()
 	time.Sleep(70 * time.Millisecond)
+
+	if d.win == nil || d.win.IsDestroyed() || (abortIfSuppressed && d.isBackgroundSuppressed()) {
+		return
+	}
 
 	// Re-apply once if macOS shifted coordinates across a 2x Retina <-> 1x HDMI scale transition.
 	if !rectCenterInside(d.win.Bounds(), target.Bounds) {
@@ -1720,11 +2120,16 @@ func (d *desktop) placeWindowOnDisplay(target mygo.Display, enterFS bool) {
 		time.Sleep(90 * time.Millisecond)
 	}
 
+	if d.win == nil || d.win.IsDestroyed() || (abortIfSuppressed && d.isBackgroundSuppressed()) {
+		return
+	}
+
 	d.win.Show()
 	d.win.Focus()
 	if enterFS {
 		time.Sleep(160 * time.Millisecond)
-		if d.win != nil && !d.win.IsDestroyed() && !d.win.IsFullScreen() {
+		if d.win != nil && !d.win.IsDestroyed() && !d.win.IsFullScreen() &&
+			!(abortIfSuppressed && d.isBackgroundSuppressed()) && !d.minimized.Load() {
 			d.win.SetFullScreen(true)
 		}
 	}
@@ -1732,7 +2137,7 @@ func (d *desktop) placeWindowOnDisplay(target mygo.Display, enterFS bool) {
 }
 
 func (d *desktop) ensureOnTargetDisplay() {
-	if d.win == nil || d.win.IsDestroyed() || d.controller.Snapshot().Hidden {
+	if d.isBackgroundSuppressed() {
 		return
 	}
 	target := d.preferredDisplay()
@@ -1748,7 +2153,10 @@ func (d *desktop) ensureOnTargetDisplay() {
 	if d.win.IsFullScreen() {
 		wantFS = true
 	}
-	d.placeWindowOnDisplay(target, wantFS)
+	if d.controller.Snapshot().HideDockIcon && !d.win.IsFullScreen() {
+		wantFS = false
+	}
+	d.placeWindowOnDisplay(target, wantFS, true)
 }
 
 func (d *desktop) moveToDisplay(displayID int64) {
@@ -1772,11 +2180,14 @@ func (d *desktop) moveToDisplay(displayID int64) {
 	wantFS := d.wasFullScreen
 	d.mu.Unlock()
 
-	if !d.controller.Snapshot().Hidden {
+	if !d.isBackgroundSuppressed() {
 		if d.win.IsFullScreen() {
 			wantFS = true
 		}
-		d.placeWindowOnDisplay(target, wantFS)
+		if d.controller.Snapshot().HideDockIcon && !d.win.IsFullScreen() {
+			wantFS = false
+		}
+		d.placeWindowOnDisplay(target, wantFS, true)
 	}
 
 	if activeChromeWinID != 0 {
@@ -1851,8 +2262,11 @@ func (d *desktop) syncDisplays() {
 }
 
 func (d *desktop) syncKeepAwake() {
-	snap := d.controller.Snapshot()
-	wantAwake := snap.KeepAwake && !snap.Hidden
+	d.syncKeepAwakeFor(d.controller.Snapshot())
+}
+
+func (d *desktop) syncKeepAwakeFor(snap State) {
+	wantAwake := snap.KeepAwake && !snap.Hidden && !d.minimized.Load()
 	d.mu.Lock()
 	hasRel := d.keepAwakeRel != nil
 	var toRelease func()

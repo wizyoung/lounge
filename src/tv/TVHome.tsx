@@ -12,6 +12,8 @@ import QRCode from 'qrcode';
 import type { Command, State, Wallpaper } from '../mygo';
 import {
   addWallpaperURL,
+  consumePendingModal,
+  onDesktopOpenModal,
   pairingURLs,
   resolveWallpaperURL,
   uploadWallpaper,
@@ -733,6 +735,48 @@ function SettingsModal({
           ))}
         </div>
 
+        <div className="settings-section-label">运行模式</div>
+
+        <div className="toggle-row">
+          <div>
+            <strong>纯控屏模式（隐藏电视界面）</strong>
+            <span>
+              {state.headlessMode
+                ? '已开启：启动时静默驻留顶部菜单栏，不弹出电视界面；关闭此窗口后即隐藏至菜单栏'
+                : '适合仅用于远程控屏的 Mac：启动时不弹出电视主屏，也无需加载电视界面内存'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className={`pill-toggle ${state.headlessMode ? 'on' : ''}`}
+            onClick={() =>
+              void send({
+                kind: 'headless-mode',
+                value: state.headlessMode ? 'false' : 'true',
+                target: 'keep-window',
+              })
+            }
+            aria-pressed={state.headlessMode}
+          >
+            <span />
+          </button>
+        </div>
+
+        <div className="toggle-row">
+          <div>
+            <strong>隐藏程序坞（Dock）图标</strong>
+            <span>仅保留顶部菜单栏图标，不占用程序坞空间（进入全屏观影时将自动临时显示）</span>
+          </div>
+          <button
+            type="button"
+            className={`pill-toggle ${state.hideDockIcon ? 'on' : ''}`}
+            onClick={() => void send({ kind: 'hide-dock', value: state.hideDockIcon ? 'false' : 'true' })}
+            aria-pressed={state.hideDockIcon}
+          >
+            <span />
+          </button>
+        </div>
+
         <div className="toggle-row">
           <div>
             <strong>观影期间防止屏幕休眠</strong>
@@ -785,7 +829,7 @@ function SettingsModal({
             }}
           >
             <Icon name="hide" size={16} />
-            <span>退到后台</span>
+            <span>{state.headlessMode ? '隐藏到菜单栏' : '退到后台'}</span>
           </button>
 
           <button
@@ -805,18 +849,57 @@ function SettingsModal({
   );
 }
 
+type TVModal = 'pair' | 'wallpaper' | 'sites' | 'settings' | 'quit';
+
+function parseModalParam(raw: string | null): TVModal | null {
+  if (raw === 'pair' || raw === 'wallpaper' || raw === 'sites' || raw === 'settings' || raw === 'quit') {
+    return raw;
+  }
+  return null;
+}
+
 export function TVHome({ state, send }: Props) {
-  const [modal, setModal] = useState<'pair' | 'wallpaper' | 'sites' | 'settings' | 'quit' | null>(null);
+  const [modal, setModal] = useState<TVModal | null>(() =>
+    parseModalParam(new URLSearchParams(window.location.search).get('modal')),
+  );
   const autoGuidedRef = useRef(false);
   const missingCorePerms = !state.pointerReady || !state.screenRecordingReady;
   const missingAnyPerm = missingCorePerms || !state.screenSharingReady;
 
   useEffect(() => {
-    if (!autoGuidedRef.current && missingCorePerms) {
+    if (window.location.search.includes('modal=')) {
+      window.history.replaceState(null, '', '/');
+    }
+    let active = true;
+    let receivedEvent = false;
+    const unsub = onDesktopOpenModal((raw) => {
+      const next = parseModalParam(raw);
+      if (next) {
+        receivedEvent = true;
+        autoGuidedRef.current = true;
+        setModal(next);
+      }
+    });
+    void consumePendingModal().then((raw) => {
+      if (!active || receivedEvent) return;
+      const next = parseModalParam(raw);
+      if (next) {
+        autoGuidedRef.current = true;
+        setModal(next);
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!autoGuidedRef.current && missingCorePerms && modal === null) {
       autoGuidedRef.current = true;
       setModal('settings');
     }
-  }, [missingCorePerms]);
+  }, [missingCorePerms, modal]);
   const [zone, setZone] = useState<'toolbar' | 'grid'>('grid');
   const [toolbarIndex, setToolbarIndex] = useState(0);
   const [highlightedIndex, setHighlightedIndex] = useState(() => Math.max(0, state.selected));
@@ -929,7 +1012,9 @@ export function TVHome({ state, send }: Props) {
 
       if (event.key === 'Escape') {
         event.preventDefault();
-        void send({ kind: 'exit-fullscreen', value: '' });
+        if (state.fullScreen) {
+          void send({ kind: 'exit-fullscreen', value: '' });
+        }
         return;
       }
 
@@ -983,7 +1068,7 @@ export function TVHome({ state, send }: Props) {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modal, zone, sources, selectedIndex, dockCapacity, send]);
+  }, [modal, zone, sources, selectedIndex, dockCapacity, state.fullScreen, send]);
 
   const toolbarItems = [
     {

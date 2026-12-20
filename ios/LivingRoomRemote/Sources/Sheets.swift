@@ -2604,6 +2604,79 @@ struct MoreSheet: View {
                         }
                     }
 
+                    // Mac Run Mode (Headless Screen-Control & Dock Visibility)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Mac 运行模式")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.48))
+                            .padding(.leading, 4)
+
+                        VStack(spacing: 0) {
+                            Toggle(isOn: Binding(
+                                get: { client.state.isHeadlessMode },
+                                set: { enabled in
+                                    Haptics.shared.tap()
+                                    client.sendCommand(RemoteCommand(kind: "headless-mode", value: enabled ? "true" : "false"))
+                                    client.showToast(enabled ? "Mac 已切换为纯控屏模式（隐藏电视界面）" : "已恢复 Mac 电视模式")
+                                }
+                            )) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "menubar.dock.rectangle")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.84))
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("纯控屏模式（隐藏电视界面）")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.white)
+                                        Text("启动时不弹出电视主屏，静默驻留顶部菜单栏")
+                                            .font(.caption2)
+                                            .foregroundStyle(.white.opacity(0.5))
+                                    }
+                                }
+                            }
+                            .tint(Color(hex: "#30d158"))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+
+                            Divider()
+                                .overlay(Color.white.opacity(0.08))
+                                .padding(.leading, 50)
+
+                            Toggle(isOn: Binding(
+                                get: { client.state.isHideDockIcon },
+                                set: { enabled in
+                                    Haptics.shared.tap()
+                                    client.sendCommand(RemoteCommand(kind: "hide-dock", value: enabled ? "true" : "false"))
+                                    client.showToast(enabled ? "已隐藏 Mac 程序坞图标（仅保留顶部菜单栏）" : "已恢复显示 Mac 程序坞图标")
+                                }
+                            )) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "dock.arrow.down.rectangle")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.84))
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("隐藏 Mac Dock 图标")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.white)
+                                        Text("仅保留顶部状态栏图标，不占用底部程序坞")
+                                            .font(.caption2)
+                                            .foregroundStyle(.white.opacity(0.5))
+                                    }
+                                }
+                            }
+                            .tint(Color(hex: "#30d158"))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                        }
+                        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                        )
+                    }
+
                     // Clean Grouped System Actions
                     VStack(spacing: 0) {
                         ControlActionRow(icon: "square.grid.2x2", title: "管理网站与排序", showChevron: true) {
@@ -2611,9 +2684,14 @@ struct MoreSheet: View {
                             onOpenManager()
                         }
                         Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 48)
-                        ControlActionRow(icon: "eye.slash", title: "退到 Mac 后台") {
+                        ControlActionRow(
+                            icon: client.state.hidden ? "tv" : "eye.slash",
+                            title: client.state.hidden
+                                ? (client.state.isHeadlessMode ? "临时打开 Mac 电视 / 配对窗口" : "唤起 Mac 电视界面")
+                                : (client.state.isHeadlessMode ? "隐藏 Mac 窗口到菜单栏" : "退到 Mac 后台")
+                        ) {
                             Haptics.shared.tap()
-                            client.sendCommand(RemoteCommand(kind: "hide"))
+                            client.sendCommand(RemoteCommand(kind: client.state.hidden ? "wake" : "hide"))
                             dismiss()
                         }
                         Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 48)

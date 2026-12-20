@@ -63,6 +63,8 @@ struct TVState: Codable, Equatable {
     var videoCurrentTime: Double? = nil
     var videoDuration: Double? = nil
     var hidden: Bool = false
+    var headlessMode: Bool? = nil
+    var hideDockIcon: Bool? = nil
     var screenLocked: Bool? = nil
     var clamshellClosed: Bool? = nil
     var fullScreen: Bool = true
@@ -83,6 +85,9 @@ struct TVState: Codable, Equatable {
     var hostName: String? = nil
     var macUsername: String? = nil
     var revision: Int = 0
+
+    var isHeadlessMode: Bool { headlessMode == true }
+    var isHideDockIcon: Bool { hideDockIcon == true }
 
     var activeSource: Source? {
         sources.first(where: { $0.id == activeSourceId })

@@ -32,7 +32,7 @@ func applyWindowLayoutPreset(_ string, _ uint32) error {
 	return errors.New("仅 macOS 支持窗口排版")
 }
 
-func setLoungeTVRestoreHooks(_ func() bool, _ func()) {}
+func setLoungeTVRestoreHooks(_ func() bool, _ func(bool) bool) {}
 
 func readSystemClipboardText() string { return "" }
 

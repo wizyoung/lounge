@@ -308,10 +308,10 @@ var savedVirtualWindows struct {
 var loungeTVHooks struct {
 	mu            sync.RWMutex
 	shouldKeepTV  func() bool
-	restoreOnTV   func()
+	restoreOnTV   func(force bool) bool
 }
 
-func setLoungeTVRestoreHooks(shouldKeep func() bool, restore func()) {
+func setLoungeTVRestoreHooks(shouldKeep func() bool, restore func(force bool) bool) {
 	loungeTVHooks.mu.Lock()
 	loungeTVHooks.shouldKeepTV = shouldKeep
 	loungeTVHooks.restoreOnTV = restore
@@ -420,8 +420,8 @@ func maybeRestoreLoungeOnTVKeepingFocus(refocusPID int32, refocusBundle string, 
 			return
 		}
 	}
-	if restore != nil {
-		restore()
+	if restore != nil && !restore(force) {
+		return
 	}
 	_ = activateRunningMacApp(int32(os.Getpid()), "local.tvcontroller.livingroom")
 	time.Sleep(200 * time.Millisecond)

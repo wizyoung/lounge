@@ -76,6 +76,8 @@ export interface State {
   videoCurrentTime: number;
   videoDuration: number;
   hidden: boolean;
+  headlessMode: boolean;
+  hideDockIcon: boolean;
   screenLocked: boolean;
   clamshellClosed: boolean;
   fullScreen: boolean;
@@ -137,6 +139,9 @@ export const LivingRoom = {
   addWallpaperURL(name: string, rawURL: string): Promise<State> {
     return call("LivingRoom.AddWallpaperURL", name, rawURL);
   },
+  consumePendingModal(): Promise<string> {
+    return call("LivingRoom.ConsumePendingModal");
+  },
   fetchMeta(rawURL: string): Promise<SiteMeta> {
     return call("LivingRoom.FetchMeta", rawURL);
   },
@@ -162,4 +167,5 @@ export const LivingRoom = {
 /** Events sent by the Go side. Subscribe with `events.name.on(listener)`. */
 export const events = {
   stateChanged: event<State>("stateChanged"),
+  openModal: event<string>("openModal"),
 } as const;

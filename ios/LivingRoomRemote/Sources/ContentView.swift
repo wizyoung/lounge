@@ -103,7 +103,7 @@ struct ContentView: View {
                         lockScreenBanner
                     } else if audioOnlyStream.audioEnabled {
                         privateAudioBanner
-                    } else if client.state.hidden {
+                    } else if client.state.hidden && !client.state.isHeadlessMode {
                         wakeBanner
                     } else if !client.state.pointerReady && !client.interaction.pointerReady {
                         accessibilityBanner
@@ -1168,9 +1168,16 @@ struct ContentView: View {
                 }
             }
 
-            horizontalDockPill(icon: "house.fill", title: "主页") {
-                Haptics.shared.click()
-                client.sendCommand(RemoteCommand(kind: "home"))
+            if client.state.isHeadlessMode {
+                horizontalDockPill(icon: "magnifyingglass", title: "聚焦") {
+                    Haptics.shared.click()
+                    client.sendKey("cmd+space")
+                }
+            } else {
+                horizontalDockPill(icon: "house.fill", title: "主页") {
+                    Haptics.shared.click()
+                    client.sendCommand(RemoteCommand(kind: "home"))
+                }
             }
         }
     }
@@ -1224,12 +1231,25 @@ struct ContentView: View {
                 }
             }
 
-            horizontalDockPill(
-                icon: isHidden ? "tv.fill" : "rectangle.compress.vertical",
-                title: isHidden ? "唤起" : "后台"
-            ) {
-                Haptics.shared.tap()
-                client.sendCommand(RemoteCommand(kind: isHidden ? "wake" : "hide"))
+            if client.state.isHeadlessMode {
+                horizontalDockPill(
+                    icon: "macwindow.on.rectangle",
+                    title: "控屏",
+                    tintBg: Color(hex: "#5e9eff").opacity(0.22),
+                    tintFg: Color(hex: "#9cc2ff"),
+                    tintBorder: Color(hex: "#5e9eff").opacity(0.42)
+                ) {
+                    Haptics.shared.click()
+                    openScreenShare()
+                }
+            } else {
+                horizontalDockPill(
+                    icon: isHidden ? "tv.fill" : "rectangle.compress.vertical",
+                    title: isHidden ? "唤起" : "后台"
+                ) {
+                    Haptics.shared.tap()
+                    client.sendCommand(RemoteCommand(kind: isHidden ? "wake" : "hide"))
+                }
             }
         }
     }

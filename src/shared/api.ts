@@ -121,6 +121,8 @@ export const initialState: State = {
   videoCurrentTime: 0,
   videoDuration: 0,
   hidden: false,
+  headlessMode: false,
+  hideDockIcon: false,
   fullScreen: true,
   volume: 50,
   muted: false,
@@ -439,6 +441,12 @@ export async function sendCommand(command: Command): Promise<State | null> {
   } else if (command.kind === 'wallpaper-remove') {
     next.wallpapers = next.wallpapers.filter((w) => w.id !== command.value || w.builtin);
     if (next.wallpaperId === command.value) next.wallpaperId = 'liftoff-sunset';
+  } else if (command.kind === 'headless-mode') {
+    const enabled = command.value === 'true' || command.value === '1';
+    next.headlessMode = enabled;
+    if (enabled && command.target !== 'keep-window') next.hidden = true;
+  } else if (command.kind === 'hide-dock') {
+    next.hideDockIcon = command.value === 'true' || command.value === '1';
   }
   previewState = next;
   return next;
@@ -446,6 +454,19 @@ export async function sendCommand(command: Command): Promise<State | null> {
 
 export function onDesktopState(callback: (state: State) => void): () => void {
   return isDesktop && !isRemote ? events.stateChanged.on(callback) : () => {};
+}
+
+export function onDesktopOpenModal(callback: (modal: string) => void): () => void {
+  return isDesktop && !isRemote ? events.openModal.on(callback) : () => {};
+}
+
+export async function consumePendingModal(): Promise<string> {
+  if (!isDesktop || isRemote) return '';
+  try {
+    return await LivingRoom.consumePendingModal();
+  } catch {
+    return '';
+  }
 }
 
 export async function pairingURLs(): Promise<string[]> {

@@ -1672,12 +1672,14 @@ struct ScreenShareView: View {
                 } label: {
                     Label("拉回该应用所有窗口", systemImage: "rectangle.stack.badge.plus")
                 }
-                Button {
-                    Haptics.shared.click()
-                    client.sendWindowLayout("restore-lounge", onDisplayID: stream.activeDisplayID)
-                    client.showToast("已恢复电视端 Lounge 主屏")
-                } label: {
-                    Label("恢复电视端 Lounge", systemImage: "tv.fill")
+                if !client.state.isHeadlessMode {
+                    Button {
+                        Haptics.shared.click()
+                        client.sendWindowLayout("restore-lounge", onDisplayID: stream.activeDisplayID)
+                        client.showToast("已恢复电视端 Lounge 主屏")
+                    } label: {
+                        Label("恢复电视端 Lounge", systemImage: "tv.fill")
+                    }
                 }
                 Button {
                     Haptics.shared.click()
@@ -1765,12 +1767,14 @@ struct ScreenShareView: View {
                 Label("拉回 Dock 栏到当前屏", systemImage: "dock.rectangle")
             }
 
-            Button {
-                Haptics.shared.click()
-                client.sendWindowLayout("restore-lounge", onDisplayID: stream.activeDisplayID)
-                client.showToast("已恢复电视端 Lounge 主屏")
-            } label: {
-                Label("恢复电视端 Lounge", systemImage: "tv.fill")
+            if !client.state.isHeadlessMode {
+                Button {
+                    Haptics.shared.click()
+                    client.sendWindowLayout("restore-lounge", onDisplayID: stream.activeDisplayID)
+                    client.showToast("已恢复电视端 Lounge 主屏")
+                } label: {
+                    Label("恢复电视端 Lounge", systemImage: "tv.fill")
+                }
             }
 
             Button {

@@ -51,6 +51,8 @@ type AppConfig struct {
 	PointerSmooth    string      `json:"pointerSmooth,omitempty"`
 	KeepAwake        bool        `json:"keepAwake"`
 	AutoPauseOnHide  bool        `json:"autoPauseOnHide"`
+	HeadlessMode     bool        `json:"headlessMode,omitempty"`
+	HideDockIcon     bool        `json:"hideDockIcon,omitempty"`
 	WallpaperID      string      `json:"wallpaperId,omitempty"`
 	WallpaperDim     *int        `json:"wallpaperDim,omitempty"`
 	CustomWallpapers []Wallpaper `json:"customWallpapers,omitempty"`
@@ -331,6 +333,8 @@ func loadConfig(path string) AppConfig {
 	cfg.PointerSmooth = normalizePointerSmoothMode(loaded.PointerSmooth)
 	cfg.KeepAwake = loaded.KeepAwake
 	cfg.AutoPauseOnHide = loaded.AutoPauseOnHide
+	cfg.HeadlessMode = loaded.HeadlessMode
+	cfg.HideDockIcon = loaded.HideDockIcon
 	mergedWallpapers := mergeWallpapers(loaded.CustomWallpapers, path)
 	cfg.CustomWallpapers = customOnlyWallpapers(mergedWallpapers)
 	if loaded.WallpaperID != "" && hasWallpaperID(mergedWallpapers, loaded.WallpaperID) {

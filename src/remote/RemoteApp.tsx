@@ -619,7 +619,7 @@ export function RemoteApp({ state, interaction, connected, authError, send }: Pr
         </div>
       )}
 
-      {state.hidden && connected && (
+      {state.hidden && !state.headlessMode && connected && (
         <button
           className="wake-tv-banner"
           onClick={() => runAction({ kind: 'wake', value: '' })}
@@ -632,9 +632,9 @@ export function RemoteApp({ state, interaction, connected, authError, send }: Pr
         </button>
       )}
 
-      <section className={`control-hero ${!connected || state.hidden ? 'dimmed' : ''}`}>
+      <section className={`control-hero ${!connected ? 'dimmed' : ''}`}>
         <TrackpadSurface
-          ready={connected && interaction.pointerReady && !state.hidden}
+          ready={connected && interaction.pointerReady}
           needPermission={connected && !interaction.pointerReady}
           send={send}
           onOpenKeyboard={openKeyboard}

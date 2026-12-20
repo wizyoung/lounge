@@ -665,3 +665,85 @@ func TestPointerSummonDockIsFastCommand(t *testing.T) {
 		t.Fatalf("expected window-layout to be dispatched as a fast command")
 	}
 }
+
+func TestHeadlessModeAndHideDockPersistence(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	c := newController(cfgPath)
+
+	snap := c.Snapshot()
+	if snap.HeadlessMode || snap.HideDockIcon || snap.Hidden {
+		t.Fatalf("expected defaults headless=false hideDock=false hidden=false, got %+v", snap)
+	}
+
+	// Enabling headless mode from Settings modal (keep-window) preserves visibility until closed.
+	st, err := c.Send(Command{Kind: "headless-mode", Value: "true", Target: "keep-window"})
+	if err != nil || !st.HeadlessMode || st.Hidden {
+		t.Fatalf("headless-mode keep-window failed: headless=%v hidden=%v err=%v", st.HeadlessMode, st.Hidden, err)
+	}
+
+	// Enabling headless mode normally immediately hides the TV window and clears InVideoFullscreen.
+	c.UpdateRuntime(func(s *State) { s.InVideoFullscreen = true })
+	st, err = c.Send(Command{Kind: "headless-mode", Value: "true"})
+	if err != nil || !st.HeadlessMode || !st.Hidden || st.InVideoFullscreen {
+		t.Fatalf("headless-mode enable failed: headless=%v hidden=%v inVideoFS=%v err=%v",
+			st.HeadlessMode, st.Hidden, st.InVideoFullscreen, err)
+	}
+
+	// Opening setup window serializes cleanly through Controller.Send without disabling headlessMode.
+	st, err = c.Send(Command{Kind: "open-setup", Value: "pair"})
+	if err != nil || !st.HeadlessMode || st.Hidden || st.Screen != "home" || st.InVideoFullscreen {
+		t.Fatalf("open-setup failed: headless=%v hidden=%v screen=%q inVideoFS=%v err=%v",
+			st.HeadlessMode, st.Hidden, st.Screen, st.InVideoFullscreen, err)
+	}
+	st, err = c.Send(Command{Kind: "hide"})
+	if err != nil || !st.Hidden || !st.HeadlessMode {
+		t.Fatalf("hide after open-setup failed: hidden=%v headless=%v err=%v", st.Hidden, st.HeadlessMode, err)
+	}
+
+	// Stray "home" command while headless & hidden must NOT wake the TV window.
+	st, err = c.Send(Command{Kind: "home"})
+	if err != nil || !st.Hidden || !st.HeadlessMode {
+		t.Fatalf("expected home while headless to keep hidden=true, got hidden=%v headless=%v err=%v", st.Hidden, st.HeadlessMode, err)
+	}
+
+	// Toggle Dock icon hiding independently.
+	st, err = c.Send(Command{Kind: "hide-dock", Value: "true"})
+	if err != nil || !st.HideDockIcon || !st.HeadlessMode {
+		t.Fatalf("hide-dock enable failed: hideDock=%v headless=%v err=%v", st.HideDockIcon, st.HeadlessMode, err)
+	}
+
+	// Reload from disk: headlessMode starts Hidden=true and preserves hideDockIcon=true.
+	reloaded := newController(cfgPath)
+	rSnap := reloaded.Snapshot()
+	if !rSnap.HeadlessMode || !rSnap.HideDockIcon || !rSnap.Hidden {
+		t.Fatalf("expected reloaded headless=true hideDock=true hidden=true, got headless=%v hideDock=%v hidden=%v",
+			rSnap.HeadlessMode, rSnap.HideDockIcon, rSnap.Hidden)
+	}
+
+	// Fast path must propagate headlessMode without allocations.
+	var fastSeen State
+	reloaded.fastExecute = func(cmd Command, state State) error {
+		fastSeen = state
+		return nil
+	}
+	if _, err := reloaded.Send(Command{Kind: "pointer-start"}); err != nil {
+		t.Fatalf("pointer-start failed: %v", err)
+	}
+	if !fastSeen.HeadlessMode || !fastSeen.Hidden {
+		t.Fatalf("expected fastExecute to see headless=true hidden=true, got %+v", fastSeen)
+	}
+
+	// Disabling both flags persists cleanly across reload.
+	if _, err := reloaded.Send(Command{Kind: "headless-mode", Value: "false"}); err != nil {
+		t.Fatalf("headless-mode disable failed: %v", err)
+	}
+	if _, err := reloaded.Send(Command{Kind: "hide-dock", Value: "false"}); err != nil {
+		t.Fatalf("hide-dock disable failed: %v", err)
+	}
+	reloaded2 := newController(cfgPath)
+	r2 := reloaded2.Snapshot()
+	if r2.HeadlessMode || r2.HideDockIcon || r2.Hidden {
+		t.Fatalf("expected reloaded2 all false, got headless=%v hideDock=%v hidden=%v",
+			r2.HeadlessMode, r2.HideDockIcon, r2.Hidden)
+	}
+}

@@ -19,12 +19,21 @@ var frontend embed.FS
 var siteBridgeScript string
 
 var StateChanged = mygo.NewEvent[State]("stateChanged")
+var OpenModal = mygo.NewEvent[string]("openModal")
 
 // LivingRoom is the bound desktop IPC service exposed to the TV frontend.
 type LivingRoom struct {
-	controller   *Controller
-	remote       *RemoteServer
-	startupError string
+	controller          *Controller
+	remote              *RemoteServer
+	consumePendingModal func() string
+	startupError        string
+}
+
+func (s *LivingRoom) ConsumePendingModal() string {
+	if s.consumePendingModal == nil {
+		return ""
+	}
+	return s.consumePendingModal()
 }
 
 func (s *LivingRoom) State() State {
@@ -82,11 +91,17 @@ func main() {
 	service := &LivingRoom{controller: controller}
 	mygo.Bind(service)
 
+	mygo.App.OnWindowAllClosed(func() {})
+	if controller.Snapshot().HideDockIcon {
+		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+	}
+
 	mygo.App.WhenReady(func() {
 		d := newDesktop(controller)
 		controller.execute = d.execute
 		controller.fastExecute = d.executeFast
 		controller.interaction = d.interaction
+		service.consumePendingModal = d.consumePendingModal
 
 		d.start()
 

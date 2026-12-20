@@ -56,6 +56,8 @@ type State struct {
 	VideoCurrentTime  float64       `json:"videoCurrentTime"`
 	VideoDuration     float64       `json:"videoDuration"`
 	Hidden            bool          `json:"hidden"`
+	HeadlessMode      bool          `json:"headlessMode"`
+	HideDockIcon      bool          `json:"hideDockIcon"`
 	ScreenLocked      bool          `json:"screenLocked"`
 	ClamshellClosed   bool          `json:"clamshellClosed"`
 	FullScreen        bool          `json:"fullScreen"`
@@ -169,6 +171,9 @@ func newController(cfgPath string) *Controller {
 			Presets:              presetCatalog(),
 			Selected:             0,
 			Screen:               "home",
+			Hidden:               cfg.HeadlessMode,
+			HeadlessMode:         cfg.HeadlessMode,
+			HideDockIcon:         cfg.HideDockIcon,
 			OpenTabs:             []TabInfo{},
 			Displays:             []DisplayInfo{},
 			DisplayID:            cfg.DisplayID,
@@ -373,12 +378,30 @@ func (c *Controller) Send(cmd Command) (State, error) {
 		}
 	case "home":
 		next.Screen = "home"
-		next.Hidden = false
 		next.InVideoFullscreen = false
+		if !next.HeadlessMode {
+			next.Hidden = false
+		}
 	case "hide":
 		next.Hidden = true
+		next.InVideoFullscreen = false
 	case "wake":
 		next.Hidden = false
+	case "open-setup":
+		next.Screen = "home"
+		next.Hidden = false
+		next.InVideoFullscreen = false
+	case "headless-mode":
+		enabled := strings.EqualFold(strings.TrimSpace(cmd.Value), "true") || strings.TrimSpace(cmd.Value) == "1"
+		next.HeadlessMode = enabled
+		if enabled && cmd.Target != "keep-window" {
+			next.Hidden = true
+			next.InVideoFullscreen = false
+		}
+		persistConfig = true
+	case "hide-dock":
+		next.HideDockIcon = strings.EqualFold(strings.TrimSpace(cmd.Value), "true") || strings.TrimSpace(cmd.Value) == "1"
+		persistConfig = true
 	case "quit", "lock-screen":
 		// Handled by desktop executor
 	case "back", "fullscreen", "exit-fullscreen", "video-fullscreen", "hud", "reload":
@@ -607,7 +630,8 @@ func (c *Controller) Send(cmd Command) (State, error) {
 	next.ScreenSharingReady = screenSharingPortReady()
 	next.HostName = c.state.HostName
 	next.MacUsername = c.state.MacUsername
-	if cmd.Kind != "home" && cmd.Kind != "open" && cmd.Kind != "select" && cmd.Kind != "close-tab" {
+	if cmd.Kind != "home" && cmd.Kind != "open" && cmd.Kind != "select" && cmd.Kind != "close-tab" &&
+		cmd.Kind != "hide" && cmd.Kind != "open-setup" && cmd.Kind != "headless-mode" {
 		next.InVideoFullscreen = c.state.InVideoFullscreen
 	}
 	next.VideoCurrentTime = c.state.VideoCurrentTime
@@ -632,6 +656,12 @@ func (c *Controller) Send(cmd Command) (State, error) {
 	if cmd.Kind != "pointer-smooth" {
 		next.PointerSmooth = c.state.PointerSmooth
 	}
+	if cmd.Kind != "headless-mode" {
+		next.HeadlessMode = c.state.HeadlessMode
+	}
+	if cmd.Kind != "hide-dock" {
+		next.HideDockIcon = c.state.HideDockIcon
+	}
 	next.Revision = c.state.Revision + 1
 	c.state = next
 
@@ -640,6 +670,8 @@ func (c *Controller) Send(cmd Command) (State, error) {
 		c.cfg.DisplayID = next.DisplayID
 		c.cfg.PointerSmooth = normalizePointerSmoothMode(next.PointerSmooth)
 		c.cfg.KeepAwake = next.KeepAwake
+		c.cfg.HeadlessMode = next.HeadlessMode
+		c.cfg.HideDockIcon = next.HideDockIcon
 		c.cfg.WallpaperID = next.WallpaperID
 		dim := next.WallpaperDim
 		c.cfg.WallpaperDim = &dim
@@ -705,9 +737,10 @@ func (c *Controller) commitCustomWallpaper(name, subtitle string, data []byte) (
 }
 
 func (c *Controller) sendFast(cmd Command) (State, error) {
-	// Zero-allocation read of only the two guard fields needed on the 120Hz pointer path.
+	// Zero-allocation read of only the guard fields needed on the 120Hz pointer path.
 	c.mu.RLock()
 	hidden := c.state.Hidden
+	headlessMode := c.state.HeadlessMode
 	screen := c.state.Screen
 	fn := c.fastExecute
 	if fn == nil {
@@ -741,7 +774,7 @@ func (c *Controller) sendFast(cmd Command) (State, error) {
 	}
 
 	if fn != nil {
-		if err := fn(cmd, State{Screen: screen, Hidden: hidden}); err != nil {
+		if err := fn(cmd, State{Screen: screen, Hidden: hidden, HeadlessMode: headlessMode}); err != nil {
 			return State{}, err
 		}
 	}
