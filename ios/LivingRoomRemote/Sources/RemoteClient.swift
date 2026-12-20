@@ -308,6 +308,15 @@ final class RemoteClient: ObservableObject {
     private var routeCooldownUntil: [String: TimeInterval] = [:]
     private let routeCooldownSec: TimeInterval = 30.0
     private var lastCooldownReset: TimeInterval = 0
+    private var pointerAbsSeq: UInt32 = 0
+
+    private func nextPointerAbsSeq() -> UInt32 {
+        pointerAbsSeq &+= 1
+        if pointerAbsSeq == 0 {
+            pointerAbsSeq = 1
+        }
+        return pointerAbsSeq
+    }
 
     private enum RouteKind: String {
         case usb, lan, p2p, ponte
@@ -1237,14 +1246,18 @@ final class RemoteClient: ObservableObject {
         udpActive = false
     }
 
-    private func sendUDP(opcode: UInt8, v1: Float, v2: Float) -> Bool {
-        var packet = Data(capacity: 17)
+    private func sendUDP(opcode: UInt8, v1: Float, v2: Float, seq: UInt32? = nil) -> Bool {
+        var packet = Data(capacity: seq == nil ? 17 : 21)
         packet.append(tokenDigest8)
         packet.append(opcode)
         var b1 = v1.bitPattern.bigEndian
         var b2 = v2.bitPattern.bigEndian
         withUnsafeBytes(of: &b1) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &b2) { packet.append(contentsOf: $0) }
+        if let seq {
+            var s = seq.bigEndian
+            withUnsafeBytes(of: &s) { packet.append(contentsOf: $0) }
+        }
 
         // Priority 1: Native USB wire fast-lane (<0.5ms, TCP_NODELAY, zero Wi-Fi jitter!)
         if currentRouteKind == .usb && usbBridge.sendPointerPacket(packet) {
@@ -1358,22 +1371,48 @@ final class RemoteClient: ObservableObject {
         sendCommand(RemoteCommand(kind: "pinch-zoom", dx: delta, dy: Double(phase)))
     }
 
+    /// True when the connected Mac server advertises native middle/back/forward mouse button support.
+    /// Prevents older Mac servers from misinterpreting extended buttons as accidental left-clicks.
+    var supportsExtendedMouseButtons: Bool {
+        state.extendedMouseButtons == true
+    }
+
+    private func isExtendedMouseButton(_ action: String) -> Bool {
+        action == "middle" || action == "back" || action == "forward"
+    }
+
     func sendPointerClick(_ button: String) {
-        let code: Float = button == "right" ? 1 : (button == "double" ? 2 : 0)
+        if isExtendedMouseButton(button) && !supportsExtendedMouseButtons {
+            return
+        }
+        let code: Float
+        switch button {
+        case "right": code = 1
+        case "double": code = 2
+        case "middle": code = 3
+        case "back": code = 4
+        case "forward": code = 5
+        default: code = 0
+        }
         if sendUDP(opcode: 3, v1: code, v2: 0) { return }
         sendCommand(RemoteCommand(kind: "pointer-click", value: button))
     }
 
     /// Direct absolute Mac Quartz coordinate action for Screen Sharing direct-touch & Mac Catalyst mouse mode.
-    /// action: "move" | "left" | "right" | "double" | "drag-start" | "drag-end"
+    /// action: "move" | "left" | "right" | "double" | "middle" | "back" | "forward" | "drag-start" | "drag-end"
     func sendPointerAbs(x: Double, y: Double, action: String) {
-        sendCommand(RemoteCommand(kind: "pointer-abs", value: action, dx: x, dy: y))
+        if isExtendedMouseButton(action) && !supportsExtendedMouseButtons {
+            return
+        }
+        let seq: UInt32? = supportsExtendedMouseButtons ? nextPointerAbsSeq() : nil
+        sendCommand(RemoteCommand(kind: "pointer-abs", value: action, dx: x, dy: y, seq: seq))
     }
 
-    /// Ultra-low-latency 120Hz UDP absolute cursor hover (falls back to WebSocket on Surge Ponte).
+    /// Ultra-low-latency 120Hz UDP absolute cursor hover with monotonic uint32 seq (drops out-of-order WAN datagrams).
     func sendPointerAbsHover(x: Double, y: Double) {
-        if sendUDP(opcode: 12, v1: Float(x), v2: Float(y)) { return }
-        sendCommand(RemoteCommand(kind: "pointer-abs", value: "move", dx: x, dy: y))
+        let seq: UInt32? = supportsExtendedMouseButtons ? nextPointerAbsSeq() : nil
+        if sendUDP(opcode: 12, v1: Float(x), v2: Float(y), seq: seq) { return }
+        sendCommand(RemoteCommand(kind: "pointer-abs", value: "move", dx: x, dy: y, seq: seq))
     }
 
     func sendPointerCenter() {
@@ -1464,6 +1503,10 @@ final class RemoteClient: ObservableObject {
     }
 
     private func sendCommandHTTP(_ command: RemoteCommand) async {
+        if (command.kind == "pointer-click" || command.kind == "pointer-abs") &&
+            isExtendedMouseButton(command.value) && !supportsExtendedMouseButtons {
+            return
+        }
         let h = activeHost.isEmpty ? host : activeHost
         let p = activePort > 0 ? activePort : tcpPort
         guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/command") else { return }
@@ -1471,7 +1514,11 @@ final class RemoteClient: ObservableObject {
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONEncoder().encode(command)
+        var wireCommand = command
+        if !supportsExtendedMouseButtons {
+            wireCommand.seq = nil
+        }
+        req.httpBody = try? JSONEncoder().encode(wireCommand)
         do {
             let (data, resp) = try await session.data(for: req)
             if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {

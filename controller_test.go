@@ -296,6 +296,9 @@ func TestConcurrentNavigation(t *testing.T) {
 
 func TestUDPPointerBinaryProtocol(t *testing.T) {
 	c := newTestController(t)
+	if !c.Snapshot().ExtendedMouseButtons {
+		t.Fatal("expected server State.ExtendedMouseButtons to advertise true")
+	}
 	var mu sync.Mutex
 	var got []Command
 	c.fastExecute = func(cmd Command, state State) error {
@@ -357,16 +360,24 @@ func TestUDPPointerBinaryProtocol(t *testing.T) {
 
 	// Wrong token must be ignored
 	_, _ = client.Write(makePkt("wrong-token", 1, 99, 99))
-	// Valid move + right click
+	// Valid move + right/middle/back/forward clicks + sequenced & legacy pointer-abs hover
 	_, _ = client.Write(makePkt("secret-token", 1, 12.5, -4.25))
 	_, _ = client.Write(makePkt("secret-token", 3, 1, 0))
+	_, _ = client.Write(makePkt("secret-token", 3, 3, 0))
+	_, _ = client.Write(makePkt("secret-token", 3, 4, 0))
+	_, _ = client.Write(makePkt("secret-token", 3, 5, 0))
+	absSeqPkt := make([]byte, 21)
+	copy(absSeqPkt[:17], makePkt("secret-token", 12, 320.5, 180.25))
+	binary.BigEndian.PutUint32(absSeqPkt[17:21], 42)
+	_, _ = client.Write(absSeqPkt)
+	_, _ = client.Write(makePkt("secret-token", 12, 100.0, 200.0)) // legacy 17-byte packet (seq=0)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		n := len(got)
 		mu.Unlock()
-		if n >= 2 {
+		if n >= 7 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -374,14 +385,29 @@ func TestUDPPointerBinaryProtocol(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(got) != 2 {
-		t.Fatalf("expected 2 valid UDP commands, got %+v", got)
+	if len(got) != 7 {
+		t.Fatalf("expected 7 valid UDP commands, got %+v", got)
 	}
 	if got[0].Kind != "pointer-move" || got[0].DX != 12.5 || got[0].DY != -4.25 {
 		t.Fatalf("unexpected move cmd: %+v", got[0])
 	}
 	if got[1].Kind != "pointer-click" || got[1].Value != "right" {
-		t.Fatalf("unexpected click cmd: %+v", got[1])
+		t.Fatalf("unexpected right click cmd: %+v", got[1])
+	}
+	if got[2].Kind != "pointer-click" || got[2].Value != "middle" {
+		t.Fatalf("unexpected middle click cmd: %+v", got[2])
+	}
+	if got[3].Kind != "pointer-click" || got[3].Value != "back" {
+		t.Fatalf("unexpected back click cmd: %+v", got[3])
+	}
+	if got[4].Kind != "pointer-click" || got[4].Value != "forward" {
+		t.Fatalf("unexpected forward click cmd: %+v", got[4])
+	}
+	if got[5].Kind != "pointer-abs" || got[5].Value != "move" || got[5].DX != 320.5 || got[5].DY != 180.25 || got[5].Seq != 42 {
+		t.Fatalf("unexpected sequenced abs cmd: %+v", got[5])
+	}
+	if got[6].Kind != "pointer-abs" || got[6].Value != "move" || got[6].DX != 100.0 || got[6].DY != 200.0 || got[6].Seq != 0 {
+		t.Fatalf("unexpected legacy abs cmd: %+v", got[6])
 	}
 }
 

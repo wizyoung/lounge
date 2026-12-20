@@ -89,6 +89,34 @@ type machTimebaseInfo struct {
 	Denom uint32
 }
 
+type absSeqEntry struct {
+	seq uint32
+	at  time.Time
+}
+
+const absSeqFreshWindow = 2 * time.Second
+
+func isNewerSeq32(seq, last uint32) bool {
+	return int32(seq-last) > 0
+}
+
+func resolveMouseClickEventTypes(btn string) (downType, upType, button uint32, ok bool) {
+	switch btn {
+	case "", "left":
+		return 1, 2, 0, true // kCGEventLeftMouseDown / Up
+	case "right":
+		return 3, 4, 1, true // kCGEventRightMouseDown / Up
+	case "middle":
+		return 25, 26, 2, true // kCGEventOtherMouseDown / Up (center)
+	case "back":
+		return 25, 26, 3, true // kCGEventOtherMouseDown / Up (side button 4 / XButton1)
+	case "forward":
+		return 25, 26, 4, true // kCGEventOtherMouseDown / Up (side button 5 / XButton2)
+	default:
+		return 0, 0, 0, false
+	}
+}
+
 var pointerButtonMu sync.RWMutex
 
 // smoothPointer maintains an authoritative virtual cursor with ZERO-LAG direct 1:1 120Hz passthrough
@@ -100,17 +128,18 @@ var smoothPointer struct {
 	smoothMode      string
 	lockedDisplayID uint32
 	curX            float64
-	curY        float64
-	pendingDX   float64
-	pendingDY   float64
-	lastRoundX  float64
-	lastRoundY  float64
+	curY            float64
+	pendingDX       float64
+	pendingDY       float64
+	lastRoundX      float64
+	lastRoundY      float64
 	dragging        bool
 	dragGen         uint64
 	absClickGen     uint64
 	absClickState   int64
 	lastAbsDownTime time.Time
 	lastAbsDownPt   cursorPoint
+	absSeqBySession map[uint64]absSeqEntry
 	lastActive      time.Time
 	scrollX     float64
 	scrollY     float64
@@ -562,6 +591,41 @@ func clampForPointerLocked(pt cursorPoint, fallback mygo.Rectangle) cursorPoint 
 	return clampToOnlineDisplays(pt, fallback)
 }
 
+func clampPointerAbsWithRects(rawPt cursorPoint, lockedRect cgRect, hasLocked bool, onlineRects []cgRect, fallback mygo.Rectangle) cursorPoint {
+	// Fast path: point already lies strictly inside the currently locked display; clamp via
+	// clampPointToRect so fractional coordinates near origin+size (e.g. 1511.8) never round
+	// up to 1512 into an adjacent display.
+	if hasLocked && pointInsideRect(rawPt, lockedRect) {
+		return clampPointToRect(rawPt, lockedRect)
+	}
+	// Honor absolute targets across all online displays (and clamp any boundary point like
+	// virtual maxX=2232 to the nearest online display rather than snapping back to a stale lock).
+	if len(onlineRects) > 0 {
+		return clampToDisplayRects(rawPt, onlineRects, fallback)
+	}
+	if hasLocked {
+		return clampPointToRect(rawPt, lockedRect)
+	}
+	return clampToBounds(rawPt, fallback)
+}
+
+func clampForPointerAbsLocked(rawPt cursorPoint, fallback mygo.Rectangle) cursorPoint {
+	lockedRect, hasLocked := lockedDisplayRectLocked()
+	if hasLocked && pointInsideRect(rawPt, lockedRect) {
+		return clampPointToRect(rawPt, lockedRect)
+	}
+	rects := onlineDisplayBounds()
+	for _, r := range rects {
+		if pointInsideRect(rawPt, r) {
+			return clampPointToRect(rawPt, r)
+		}
+	}
+	// Refresh display bounds cache once in case a virtual display was just created or resized.
+	invalidateDisplayBoundsCache()
+	rects = onlineDisplayBounds()
+	return clampPointerAbsWithRects(rawPt, lockedRect, hasLocked, rects, fallback)
+}
+
 // snapCursorIntoLockedDisplayLocked guarantees that if the OS cursor is still sitting on another
 // monitor when an action targets the locked Screen Share display, it immediately relocates inside
 // the locked display before moving, clicking, or scrolling.
@@ -586,6 +650,38 @@ func snapCursorIntoLockedDisplayLocked() (cursorPoint, bool) {
 	smoothPointer.pendingDY = 0
 	smoothPointer.initialized = true
 	return center, true
+}
+
+func acceptPointerAbsSeqLocked(ownerGen uint64, seq uint32, isMoveOnly bool, now time.Time) bool {
+	if seq == 0 {
+		// Legacy unsequenced client (17-byte UDP or older WS JSON without seq): always accept.
+		return true
+	}
+	if smoothPointer.absSeqBySession == nil {
+		smoothPointer.absSeqBySession = make(map[uint64]absSeqEntry)
+	}
+	prev, exists := smoothPointer.absSeqBySession[ownerGen]
+	stale := !exists || now.Sub(prev.at) > absSeqFreshWindow
+	if isMoveOnly {
+		if !stale && !isNewerSeq32(seq, prev.seq) {
+			return false
+		}
+		smoothPointer.absSeqBySession[ownerGen] = absSeqEntry{seq: seq, at: now}
+	} else {
+		// Never drop clicks or drag transitions; still advance the watermark so older delayed
+		// UDP hover packets cannot yank the cursor backward after a click/drag-start!
+		if stale || isNewerSeq32(seq, prev.seq) {
+			smoothPointer.absSeqBySession[ownerGen] = absSeqEntry{seq: seq, at: now}
+		}
+	}
+	if len(smoothPointer.absSeqBySession) > 32 {
+		for k, v := range smoothPointer.absSeqBySession {
+			if k != ownerGen && now.Sub(v.at) > 5*time.Second {
+				delete(smoothPointer.absSeqBySession, k)
+			}
+		}
+	}
+	return true
 }
 
 func clearLockedPointerDisplay() {
@@ -619,6 +715,11 @@ func releaseHeldPointerStateForSession(sessionGen uint64) {
 		smoothPointer.absClickState = 0
 		smoothPointer.lastAbsDownTime = time.Time{}
 		smoothPointer.lastAbsDownPt = cursorPoint{}
+	}
+	if sessionGen == 0 {
+		smoothPointer.absSeqBySession = nil
+	} else if smoothPointer.absSeqBySession != nil {
+		delete(smoothPointer.absSeqBySession, sessionGen)
 	}
 	smoothPointer.mu.Unlock()
 
@@ -678,6 +779,11 @@ func emitMouseEvent(pt cursorPoint, eventType uint32, button uint32, clickState 
 	}
 	// Explicitly clear modifier flags so left-clicks can NEVER turn into Control+Click (right-click).
 	quartz.setFlags(mouseEv, 0)
+	if eventType == 25 || eventType == 26 || eventType == 27 {
+		// Explicitly populate kCGMouseEventButtonNumber (field 3) so macOS apps/browsers
+		// accurately distinguish middle (2), back/XButton1 (3), and forward/XButton2 (4).
+		quartz.setInteger(mouseEv, 3, int64(button))
+	}
 	if clickState > 0 {
 		quartz.setInteger(mouseEv, 1, clickState) // kCGMouseEventClickState
 	}
@@ -1435,13 +1541,11 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			return nil
 		}
 		isMoveOnly := command.Value == "" || command.Value == "move"
-		if isMoveOnly {
-			pointerButtonMu.RLock()
-			defer pointerButtonMu.RUnlock()
-		} else {
-			pointerButtonMu.Lock()
-			defer pointerButtonMu.Unlock()
-		}
+		// Always serialize pointer-abs with exclusive lock so seq validation and Quartz
+		// CGEventPost happen atomically; prevents concurrent UDP/WS moves from posting
+		// an older seq after a newer seq already moved the cursor.
+		pointerButtonMu.Lock()
+		defer pointerButtonMu.Unlock()
 		rawPt := cursorPoint{X: command.DX, Y: command.DY}
 		now := time.Now()
 		ownerGen := command.sessionGen
@@ -1470,14 +1574,21 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 				smoothPointer.mu.Unlock()
 				return nil
 			}
-		default: // "left", "right", "double", or any unrecognized click value
+		case "left", "right", "double", "middle", "back", "forward":
 			if smoothPointer.dragging && smoothPointer.dragGen > ownerGen {
 				smoothPointer.mu.Unlock()
 				return nil
 			}
+		default:
+			smoothPointer.mu.Unlock()
+			return errors.New("无效的鼠标操作")
+		}
+		if !acceptPointerAbsSeqLocked(ownerGen, command.Seq, isMoveOnly, now) {
+			smoothPointer.mu.Unlock()
+			return nil
 		}
 		liveCur := currentCursorPoint()
-		pt := clampForPointerLocked(rawPt, bounds)
+		pt := clampForPointerAbsLocked(rawPt, bounds)
 		lockedID := smoothPointer.lockedDisplayID
 		origX, origY := smoothPointer.curX, smoothPointer.curY
 		smoothPointer.curX = pt.X
@@ -1526,7 +1637,7 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			if smoothPointer.absClickGen == ownerGen && smoothPointer.absClickState >= 1 {
 				clickState = smoothPointer.absClickState
 			}
-		default: // "left", "right", "double", or any unrecognized click value
+		default: // "left", "right", "double", "middle", "back", "forward"
 			if smoothPointer.dragging {
 				releasePrevDrag = true
 				prevDragPt = cursorPoint{X: math.Round(origX), Y: math.Round(origY)}
@@ -1604,7 +1715,21 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			}
 			time.Sleep(24 * time.Millisecond)
 			return emitMouseEvent(pt, 4, 1, 1, 0, 0)
-		default: // "left"
+		case "middle", "back", "forward":
+			downType, upType, btnNum, _ := resolveMouseClickEventTypes(command.Value)
+			if crossDisplay {
+				warpCursorHard(pt, lockedID)
+			}
+			_ = emitMouseEvent(pt, 5, 0, 0, moveDX, moveDY)
+			if crossDisplay {
+				time.Sleep(12 * time.Millisecond)
+			}
+			if err := emitMouseEvent(pt, downType, btnNum, 1, 0, 0); err != nil {
+				return err
+			}
+			time.Sleep(24 * time.Millisecond)
+			return emitMouseEvent(pt, upType, btnNum, 1, 0, 0)
+		case "left":
 			if crossDisplay {
 				warpCursorHard(pt, lockedID)
 			}
@@ -1710,9 +1835,9 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 			return emitMouseEvent(pt, 2, 0, 2, 0, 0)
 		}
 
-		downType, upType, button := uint32(1), uint32(2), uint32(0)
-		if command.Value == "right" {
-			downType, upType, button = 3, 4, 1
+		downType, upType, button, ok := resolveMouseClickEventTypes(command.Value)
+		if !ok {
+			return errors.New("无效的鼠标按键")
 		}
 
 		clickTracker.mu.Lock()

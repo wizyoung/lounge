@@ -14,6 +14,7 @@ export interface Command {
   submit?: boolean;
   source?: Source;
   order?: string[];
+  seq?: number;
 }
 
 /** DisplayInfo describes a connected monitor or external TV. */
@@ -89,6 +90,7 @@ export interface State {
   wallpapers: Wallpaper[];
   remoteClients: number;
   pointerReady: boolean;
+  extendedMouseButtons?: boolean;
   screenRecordingReady: boolean;
   screenSharingReady: boolean;
   hostName: string;

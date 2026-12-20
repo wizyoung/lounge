@@ -154,11 +154,57 @@ final class StreamLiveStats: ObservableObject {
     }
 }
 
+/// Isolated cursor shape & server-hidden state so 30Hz host cursor shape changes NEVER trigger
+/// parent SwiftUI view-tree re-renders or flicker open Menus!
+@MainActor
+final class StreamCursorState: ObservableObject {
+    @Published var shape: String = "default"
+    @Published var serverCursorHidden: Bool = false
+
+    private var observers: [UUID: (String, Bool) -> Void] = [:]
+
+    @discardableResult
+    func addObserver(_ handler: @escaping (String, Bool) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = handler
+        handler(shape, serverCursorHidden)
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        observers.removeValue(forKey: id)
+    }
+
+    func update(shape: String? = nil, serverHidden: Bool? = nil) {
+        var changed = false
+        if let s = shape, self.shape != s {
+            self.shape = s
+            changed = true
+        }
+        if let h = serverHidden, self.serverCursorHidden != h {
+            self.serverCursorHidden = h
+            changed = true
+        }
+        if changed {
+            let curShape = self.shape
+            let curHidden = self.serverCursorHidden
+            for cb in observers.values {
+                cb(curShape, curHidden)
+            }
+        }
+    }
+
+    func reset() {
+        update(shape: "default", serverHidden: false)
+    }
+}
+
 /// Hardware-accelerated H.264 screen stream receiver backed by AVSampleBufferDisplayLayer
 /// (`sampleBufferRenderer` API for iOS 17 / 18 / 26+ forward compatibility, zero Annex-B copy).
 @MainActor
 final class ScreenStreamClient: ObservableObject {
     let stats = StreamLiveStats()
+    let cursorState = StreamCursorState()
 
     @Published var status: ScreenStreamStatus = .idle
     @Published var quality: StreamQuality = .hd
@@ -170,6 +216,7 @@ final class ScreenStreamClient: ObservableObject {
     @Published var audioEnabled: Bool = false
     @Published var audioOnlyMode: Bool = false
     @Published var privacyEnabled: Bool = false
+    @Published var hideCursorRequested: Bool = false
     @Published var virtualDisplayActive: Bool = false
     @Published var virtualDisplayID: Int = 0
     @Published var virtualDisplayRequested: Bool = false
@@ -177,6 +224,7 @@ final class ScreenStreamClient: ObservableObject {
     @Published var lastErrorDetail: String? = nil
 
     private(set) var virtualLogicalSize: CGSize = CGSize(width: 720, height: 1440)
+    private var pendingVirtualSizeReconcile: Bool = false
 
     // Dedicated high-priority decode queue; never blocks SwiftUI main thread
     private let decodeQueue = DispatchQueue(label: "livingroom.screen.decode", qos: .userInteractive)
@@ -200,14 +248,28 @@ final class ScreenStreamClient: ObservableObject {
     private var reconnectAttempt: Int = 0
 
     func attachDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
+        if self.displayLayer === layer {
+            return
+        }
         self.displayLayer = layer
         let tb = ensureDisplayTimebase(for: layer)
         let state = decodeState
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldRequestKeyframe: Bool
+        if case .streaming = status, !audioOnlyMode {
+            shouldRequestKeyframe = true
+        } else {
+            shouldRequestKeyframe = false
+        }
         decodeQueue.async {
             state.displayLayer = layer
             state.timebase = tb
             state.resetPacing()
             state.waitingForKeyframe = true
+            state.waitingKeyframeSinceUptime = now
+        }
+        if shouldRequestKeyframe {
+            requestKeyframe()
         }
     }
 
@@ -240,6 +302,7 @@ final class ScreenStreamClient: ObservableObject {
         displayID: Int = 0,
         audio: Bool = false,
         audioOnly: Bool = false,
+        hideCursor: Bool = false,
         virtualDisplay: Bool = false,
         virtualSize: CGSize = CGSize(width: 540, height: 1080)
     ) {
@@ -251,6 +314,7 @@ final class ScreenStreamClient: ObservableObject {
         self.quality = isPonte ? .smooth : .hd
         self.audioOnlyMode = audioOnly
         self.audioEnabled = audioOnly || audio
+        self.hideCursorRequested = !audioOnly && hideCursor
         self.virtualDisplayRequested = !audioOnly && virtualDisplay
         if virtualSize.width >= 200 && virtualSize.height >= 200 {
             self.virtualLogicalSize = virtualSize
@@ -260,6 +324,7 @@ final class ScreenStreamClient: ObservableObject {
             }
         }
         self.virtualDisplayNotice = nil
+        self.pendingVirtualSizeReconcile = false
         self.isActive = true
         self.reconnectAttempt = 0
         self.lastErrorDetail = nil
@@ -347,6 +412,17 @@ final class ScreenStreamClient: ObservableObject {
         }
     }
 
+    func setHideCursorEnabled(_ enabled: Bool) {
+        guard !audioOnlyMode, enabled != hideCursorRequested else { return }
+        hideCursorRequested = enabled
+        if case .streaming = status {
+            sendControl([
+                "cmd": "cursor",
+                "hide": enabled,
+            ])
+        }
+    }
+
     func reconnectNow() {
         guard isActive else { return }
         reconnectTask?.cancel()
@@ -371,10 +447,13 @@ final class ScreenStreamClient: ObservableObject {
         audioEnabled = false
         audioOnlyMode = false
         privacyEnabled = false
+        hideCursorRequested = false
         virtualDisplayActive = false
         virtualDisplayID = 0
         virtualDisplayRequested = false
         virtualDisplayNotice = nil
+        pendingVirtualSizeReconcile = false
+        cursorState.reset()
         let state = decodeState
         decodeQueue.async {
             state.formatDesc = nil
@@ -447,6 +526,7 @@ final class ScreenStreamClient: ObservableObject {
         virtualDisplayRequested = false
         virtualDisplayActive = false
         virtualDisplayID = 0
+        pendingVirtualSizeReconcile = false
         let state = decodeState
         if let layer = displayLayer {
             layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
@@ -495,15 +575,20 @@ final class ScreenStreamClient: ObservableObject {
         guard abs(oldW - newW) >= 12 || abs(oldH - newH) >= 12 else { return }
         virtualLogicalSize = viewportSize
         if case .streaming = status {
-            if let layer = displayLayer {
-                layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
-            }
+            pendingVirtualSizeReconcile = false
             let state = decodeState
+            let now = ProcessInfo.processInfo.systemUptime
             decodeQueue.async {
+                // Serialize flush() with waitingForKeyframe on decodeQueue so no queued P-frame can slip in after flush!
+                state.displayLayer?.sampleBufferRenderer.flush()
                 state.resetPacing()
                 state.waitingForKeyframe = true
+                state.waitingKeyframeSinceUptime = now
             }
             sendConfig()
+        } else if isActive {
+            // Rotated while connecting/reconnecting: reconcile to the updated virtual size once `ready` arrives.
+            pendingVirtualSizeReconcile = true
         }
     }
 
@@ -512,6 +597,7 @@ final class ScreenStreamClient: ObservableObject {
     }
 
     private func sendConfig() {
+        pendingVirtualSizeReconcile = false
         var payload: [String: Any] = [
             "cmd": "config",
             "displayId": activeDisplayID,
@@ -521,6 +607,7 @@ final class ScreenStreamClient: ObservableObject {
             "audio": audioEnabled,
             "muteMac": audioEnabled,
             "privacy": privacyEnabled,
+            "hideCursor": hideCursorRequested && !audioOnlyMode,
             "virtual": virtualDisplayRequested,
         ]
         if virtualDisplayRequested {
@@ -556,6 +643,7 @@ final class ScreenStreamClient: ObservableObject {
         pingTask?.cancel()
         pingTask = nil
         disconnectAudioLane()
+        cursorState.reset()
         decodeState.socketLock.withLock {
             decodeState.activeWS = nil
         }
@@ -575,6 +663,7 @@ final class ScreenStreamClient: ObservableObject {
         }
 
         status = reconnectAttempt == 0 ? .connecting : .reconnecting
+        pendingVirtualSizeReconcile = false
 
         var comps = URLComponents()
         comps.scheme = "ws"
@@ -607,6 +696,9 @@ final class ScreenStreamClient: ObservableObject {
         } else {
             if privacyEnabled {
                 qItems.append(URLQueryItem(name: "privacy", value: "1"))
+            }
+            if hideCursorRequested {
+                qItems.append(URLQueryItem(name: "hideCursor", value: "1"))
             }
             if virtualDisplayRequested {
                 qItems.append(URLQueryItem(name: "virtual", value: "1"))
@@ -752,7 +844,7 @@ final class ScreenStreamClient: ObservableObject {
                         }
                     } else {
                         self.decodeQueue.async { [weak self] in
-                            self?.handleBinaryPacket(data)
+                            self?.handleBinaryPacket(data, from: ws)
                         }
                     }
                 }
@@ -823,14 +915,14 @@ final class ScreenStreamClient: ObservableObject {
 
     // MARK: - Binary Packet & Hardware H.264 Decoding (runs on decodeQueue)
 
-    nonisolated private func handleBinaryPacket(_ data: Data) {
+    nonisolated private func handleBinaryPacket(_ data: Data, from ws: URLSessionWebSocketTask) {
         guard !data.isEmpty else { return }
         let packetType = data[data.startIndex]
 
         switch packetType {
         case 0x01:
             let jsonData = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
-            handleControlJSON(jsonData)
+            handleControlJSON(jsonData, from: ws)
 
         case 0x02:
             handleH264CodecConfig(data)
@@ -856,7 +948,7 @@ final class ScreenStreamClient: ObservableObject {
         }
     }
 
-    nonisolated private func handleControlJSON(_ jsonData: Data) {
+    nonisolated private func handleControlJSON(_ jsonData: Data, from ws: URLSessionWebSocketTask) {
         guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
               let msgType = obj["type"] as? String else {
             return
@@ -874,6 +966,7 @@ final class ScreenStreamClient: ObservableObject {
             let codecRaw = (obj["codec"] as? String)?.lowercased() ?? "hevc"
             let codecName = codecRaw == "hevc" ? "H.265" : "H.264"
             let privacyState = (obj["privacy"] as? Bool)
+            let serverHideCursor = (obj["hideCursor"] as? Bool) ?? false
             let vActive = (obj["virtualDisplayActive"] as? Bool) ?? false
             let vID = (obj["virtualDisplayId"] as? NSNumber)?.intValue ?? 0
             decodeState.targetFPS = max(15, min(60, fpsVal))
@@ -886,10 +979,24 @@ final class ScreenStreamClient: ObservableObject {
             }
 
             Task { @MainActor in
+                guard self.isActive, self.wsTask === ws else { return }
                 self.reconnectAttempt = 0
                 self.codecLabel = codecName
                 if let p = privacyState {
                     self.privacyEnabled = p
+                }
+                self.cursorState.update(
+                    shape: serverHideCursor ? nil : "default",
+                    serverHidden: serverHideCursor
+                )
+                let desiredHideCursor = self.hideCursorRequested && !self.audioOnlyMode
+                if serverHideCursor != desiredHideCursor {
+                    // Reconcile if user toggled local cursor while connecting/reconnecting
+                    // (e.g. connect() sent hideCursor=1 before user turned it off).
+                    self.sendControl([
+                        "cmd": "cursor",
+                        "hide": desiredHideCursor,
+                    ])
                 }
                 self.virtualDisplayActive = vActive
                 self.virtualDisplayID = vID
@@ -906,6 +1013,18 @@ final class ScreenStreamClient: ObservableObject {
                     self.displays = parsedDisplays
                 }
                 self.status = .streaming
+                if self.pendingVirtualSizeReconcile && self.virtualDisplayRequested && vActive && !self.audioOnlyMode {
+                    self.pendingVirtualSizeReconcile = false
+                    let state = self.decodeState
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.decodeQueue.async {
+                        state.displayLayer?.sampleBufferRenderer.flush()
+                        state.resetPacing()
+                        state.waitingForKeyframe = true
+                        state.waitingKeyframeSinceUptime = now
+                    }
+                    self.sendConfig()
+                }
             }
         } else if msgType == "virtual_notice" {
             let msg = (obj["message"] as? String) ?? ""
@@ -914,6 +1033,19 @@ final class ScreenStreamClient: ObservableObject {
                 self.virtualDisplayRequested = false
                 if !msg.isEmpty {
                     self.virtualDisplayNotice = msg
+                }
+            }
+        } else if msgType == "cursor" {
+            let shape = (obj["shape"] as? String) ?? "default"
+            Task { @MainActor in
+                guard self.isActive, self.wsTask === ws else { return }
+                self.cursorState.update(shape: shape)
+            }
+        } else if msgType == "cursor_mode" {
+            if let hidden = obj["hidden"] as? Bool {
+                Task { @MainActor in
+                    guard self.isActive, self.wsTask === ws else { return }
+                    self.cursorState.update(shape: hidden ? nil : "default", serverHidden: hidden)
                 }
             }
         } else if msgType == "privacy" {

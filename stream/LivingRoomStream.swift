@@ -20,7 +20,8 @@ import VideoToolbox
 // Commands on stdin (newline-delimited JSON):
 //   {"cmd":"keyframe"}
 //   {"cmd":"audio","enabled":true}
-//   {"cmd":"config","displayId":0,"maxWidth":1920,"fps":60,"bitrate":4500000,"audio":false}
+//   {"cmd":"cursor","hide":true}
+//   {"cmd":"config","displayId":0,"maxWidth":1920,"fps":60,"bitrate":4500000,"audio":false,"hideCursor":false}
 //   {"cmd":"stop"}
 
 private let stdoutWriteQueue = DispatchQueue(label: "livingroom.stream.stdout", qos: .userInteractive)
@@ -115,6 +116,7 @@ struct StreamParams {
     var audio: Bool = false
     var audioOnly: Bool = false
     var privacy: Bool = false
+    var hideCursor: Bool = false
     var virtualDisplay: Bool = false
     var virtualWidth: Int = 540
     var virtualHeight: Int = 1080
@@ -1540,6 +1542,234 @@ private let displayReconfigCallback: CGDisplayReconfigurationCallBack = { displa
     streamer.handleDisplayReconfiguration(displayID: displayID, flags: flags)
 }
 
+private final class CursorShapeMonitor {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var isRunning: Bool = false
+    private var timer: DispatchSourceTimer?
+    private var lastShape: String? = nil
+    private var onShapeChange: ((String) -> Void)? = nil
+
+    // Lazily populated strictly on DispatchQueue.main from standard AppKit NSCursor bitmaps.
+    private static var knownShapesByFingerprint: [UInt64: String]? = nil
+
+    private static func mixFNV(_ hash: inout UInt64, byte: UInt8) {
+        hash ^= UInt64(byte)
+        hash &*= 0x100000001b3
+    }
+
+    private static func mixFNV(_ hash: inout UInt64, uint64 value: UInt64) {
+        var v = value.littleEndian
+        for _ in 0..<8 {
+            mixFNV(&hash, byte: UInt8(truncatingIfNeeded: v))
+            v >>= 8
+        }
+    }
+
+    private static func mixFNV(_ hash: inout UInt64, ptr: UnsafePointer<UInt8>, count: Int) {
+        for i in 0..<count {
+            hash ^= UInt64(ptr[i])
+            hash &*= 0x100000001b3
+        }
+    }
+
+    private static func fingerprint(for cursor: NSCursor) -> UInt64? {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let hot = cursor.hotSpot
+        mixFNV(&hash, uint64: (hot.x + 0.0).bitPattern)
+        mixFNV(&hash, uint64: (hot.y + 0.0).bitPattern)
+        let sz = cursor.image.size
+        mixFNV(&hash, uint64: (sz.width + 0.0).bitPattern)
+        mixFNV(&hash, uint64: (sz.height + 0.0).bitPattern)
+
+        let reps = cursor.image.representations
+        var bitmaps: [NSBitmapImageRep] = []
+        bitmaps.reserveCapacity(reps.count)
+        for rep in reps {
+            guard let bmp = rep as? NSBitmapImageRep,
+                  bmp.pixelsWide > 0,
+                  bmp.pixelsHigh > 0,
+                  bmp.bitsPerPixel > 0,
+                  bmp.bitmapData != nil else {
+                bitmaps.removeAll()
+                break
+            }
+            bitmaps.append(bmp)
+        }
+
+        if !bitmaps.isEmpty {
+            mixFNV(&hash, byte: 1)
+            mixFNV(&hash, uint64: UInt64(bitmaps.count))
+            for bmp in bitmaps {
+                mixFNV(&hash, uint64: UInt64(bitPattern: Int64(bmp.pixelsWide)))
+                mixFNV(&hash, uint64: UInt64(bitPattern: Int64(bmp.pixelsHigh)))
+                mixFNV(&hash, uint64: UInt64(bitPattern: Int64(bmp.bitsPerPixel)))
+                mixFNV(&hash, uint64: UInt64(bitPattern: Int64(bmp.samplesPerPixel)))
+                mixFNV(&hash, uint64: UInt64(bmp.bitmapFormat.rawValue))
+                mixFNV(&hash, byte: bmp.isPlanar ? 1 : 0)
+                if bmp.isPlanar {
+                    let planeCount = min(5, max(0, bmp.numberOfPlanes))
+                    var planes = [UnsafeMutablePointer<UInt8>?](repeating: nil, count: 5)
+                    planes.withUnsafeMutableBufferPointer { buf in
+                        bmp.getBitmapDataPlanes(buf.baseAddress!)
+                    }
+                    let bpp = bmp.bitsPerSample > 0 ? bmp.bitsPerSample : bmp.bitsPerPixel
+                    let rowBytes = min(bmp.bytesPerRow, (bmp.pixelsWide * bpp + 7) / 8)
+                    for p in 0..<planeCount {
+                        mixFNV(&hash, uint64: UInt64(p))
+                        if let ptr = planes[p], rowBytes > 0 {
+                            for row in 0..<bmp.pixelsHigh {
+                                mixFNV(&hash, ptr: ptr.advanced(by: row * bmp.bytesPerRow), count: rowBytes)
+                            }
+                        }
+                    }
+                } else if let ptr = bmp.bitmapData {
+                    let rowBytes = min(bmp.bytesPerRow, (bmp.pixelsWide * bmp.bitsPerPixel + 7) / 8)
+                    if rowBytes > 0 {
+                        if rowBytes == bmp.bytesPerRow {
+                            mixFNV(&hash, ptr: ptr, count: rowBytes * bmp.pixelsHigh)
+                        } else {
+                            for row in 0..<bmp.pixelsHigh {
+                                mixFNV(&hash, ptr: ptr.advanced(by: row * bmp.bytesPerRow), count: rowBytes)
+                            }
+                        }
+                    }
+                }
+            }
+            return hash
+        }
+
+        guard let tiff = cursor.image.tiffRepresentation, !tiff.isEmpty else { return nil }
+        mixFNV(&hash, byte: 2)
+        tiff.withUnsafeBytes { raw in
+            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                mixFNV(&hash, ptr: base, count: raw.count)
+            }
+        }
+        return hash
+    }
+
+    private static func lookupTableOnMain() -> [UInt64: String] {
+        if let cached = knownShapesByFingerprint {
+            return cached
+        }
+        let standardPairs: [(NSCursor, String)] = [
+            (.arrow, "default"),
+            (.iBeam, "text"),
+            (.iBeamCursorForVerticalLayout, "text"),
+            (.pointingHand, "pointer"),
+            (.openHand, "grab"),
+            (.closedHand, "grabbing"),
+            (.resizeLeftRight, "ew-resize"),
+            (.resizeLeft, "ew-resize"),
+            (.resizeRight, "ew-resize"),
+            (.resizeUpDown, "ns-resize"),
+            (.resizeUp, "ns-resize"),
+            (.resizeDown, "ns-resize"),
+            (.crosshair, "crosshair"),
+            (.operationNotAllowed, "not-allowed"),
+        ]
+        var map: [UInt64: String] = [:]
+        map.reserveCapacity(standardPairs.count)
+        for (cursor, shape) in standardPairs {
+            if let fp = fingerprint(for: cursor), map[fp] == nil {
+                map[fp] = shape
+            }
+        }
+        knownShapesByFingerprint = map
+        return map
+    }
+
+    private static func currentSystemShapeOnMain() -> String? {
+        guard let current = NSCursor.currentSystem else {
+            return "default"
+        }
+        // While typing on macOS, WindowServer temporarily swaps the cursor to a 1x1 transparent image;
+        // preserve the previous logical cursor shape (e.g. "text") instead of flickering to arrow.
+        let sz = current.image.size
+        if sz.width <= 1.5 && sz.height <= 1.5 {
+            return nil
+        }
+        guard let fp = fingerprint(for: current) else {
+            return "default"
+        }
+        return lookupTableOnMain()[fp] ?? "default"
+    }
+
+    func setActive(_ active: Bool, emitImmediately: Bool = true, onShapeChange: ((String) -> Void)? = nil) {
+        let myGen: UInt64 = lock.withLock {
+            if !active {
+                generation &+= 1
+                isRunning = false
+                self.onShapeChange = nil
+                return generation
+            }
+            if let cb = onShapeChange {
+                self.onShapeChange = cb
+            }
+            if !isRunning {
+                generation &+= 1
+                isRunning = true
+            }
+            return generation
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let stillActive: Bool = self.lock.withLock {
+                self.isRunning && self.generation == myGen
+            }
+            if !stillActive {
+                self.timer?.cancel()
+                self.timer = nil
+                self.lastShape = nil
+                return
+            }
+            if emitImmediately {
+                self.lastShape = nil
+                self.pollOnMain(expectedGen: myGen)
+            }
+            if self.timer == nil {
+                let t = DispatchSource.makeTimerSource(queue: .main)
+                t.schedule(deadline: .now() + .milliseconds(33), repeating: .milliseconds(33), leeway: .milliseconds(8))
+                t.setEventHandler { [weak self] in
+                    self?.pollOnMain(expectedGen: myGen)
+                }
+                t.resume()
+                self.timer = t
+            }
+        }
+    }
+
+    func stop() {
+        setActive(false)
+    }
+
+    private func pollOnMain(expectedGen: UInt64) {
+        let callback: ((String) -> Void)? = lock.withLock {
+            guard isRunning && generation == expectedGen else { return nil }
+            return onShapeChange
+        }
+        guard let callback else {
+            timer?.cancel()
+            timer = nil
+            lastShape = nil
+            return
+        }
+        guard let shape = Self.currentSystemShapeOnMain() else {
+            if lastShape == nil {
+                lastShape = "default"
+                callback("default")
+            }
+            return
+        }
+        if shape != lastShape {
+            lastShape = shape
+            callback(shape)
+        }
+    }
+}
+
 final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private static let settleDelaysMs: [Int] = [75, 40, 50, 60, 75, 90, 105, 120]
     private static let maxDropRetries: Int = 3
@@ -1571,6 +1801,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let privacyCurtain = PrivacyCurtain()
     private let virtualDisplay = VirtualDisplayController()
     private let powerGuard = PowerActivityGuard()
+    private let cursorMonitor = CursorShapeMonitor()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
     private var displayReconfigRegistered: Bool = false
@@ -1603,6 +1834,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var pendingFullRestart: Bool = false
     private var pendingHotUpdate: Bool = false
     private var pendingPrivacyUpdate: Bool = false
+    private var pendingCursorUpdate: Bool = false
     private var pendingReadyAck: Bool = false
     private var lastReadyPayload: [String: Any]? = nil
     private var lastEmittedReadySeq: UInt64 = 0
@@ -1682,7 +1914,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             config.height = targetH
             // 0.85x frame period avoids DisplayLink phase-beat half-rate drops (e.g. 60fps -> 30fps)
             config.minimumFrameInterval = CMTime(value: 85, timescale: CMTimeScale(max(1, params.fps) * 100))
-            config.showsCursor = true
+            config.showsCursor = !params.hideCursor
             config.queueDepth = 6
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             config.colorSpaceName = CGColorSpace.sRGB
@@ -2080,6 +2312,14 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 }
             } else {
                 let seqAdvanced = next.configSeq > prev.configSeq
+                if next.hideCursor != live.hideCursor || next.hideCursor != prev.hideCursor {
+                    if !next.audioOnly && stream != nil {
+                        pendingCursorUpdate = true
+                    }
+                    if seqAdvanced {
+                        pendingReadyAck = true
+                    }
+                }
                 if next.bitrate != prev.bitrate || next.bitrate != live.bitrate {
                     shouldApplyBitrate = true
                     if seqAdvanced {
@@ -2090,7 +2330,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 }
             }
 
-            if (pendingFullRestart || pendingHotUpdate || pendingPrivacyUpdate || pendingReadyAck) && !isReconfiguring {
+            if (pendingFullRestart || pendingHotUpdate || pendingPrivacyUpdate || pendingCursorUpdate || pendingReadyAck) && !isReconfiguring {
                 isReconfiguring = true
                 shouldLaunchLoop = true
             }
@@ -2106,12 +2346,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
-    private func scheduleReconfigure(fullRestart: Bool = false, hotUpdate: Bool = false, privacyUpdate: Bool = false, readyAck: Bool = false) {
+    private func scheduleReconfigure(fullRestart: Bool = false, hotUpdate: Bool = false, privacyUpdate: Bool = false, cursorUpdate: Bool = false, readyAck: Bool = false) {
         let shouldLaunch: Bool = stateLock.withLock {
             if isStopping { return false }
             if fullRestart { pendingFullRestart = true }
             if hotUpdate { pendingHotUpdate = true }
             if privacyUpdate { pendingPrivacyUpdate = true }
+            if cursorUpdate { pendingCursorUpdate = true }
             if readyAck { pendingReadyAck = true }
             if isReconfiguring {
                 return false
@@ -2128,13 +2369,14 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private func runReconfigureLoopAsync() async {
         while true {
-            enum StepKind { case fullRestart, hotUpdate, privacyOnly, readyAckOnly }
+            enum StepKind { case fullRestart, hotUpdate, privacyOnly, cursorOnly, readyAckOnly }
             let step: (StepKind, StreamParams, UInt64)? = stateLock.withLock {
                 if isStopping {
                     isReconfiguring = false
                     pendingFullRestart = false
                     pendingHotUpdate = false
                     pendingPrivacyUpdate = false
+                    pendingCursorUpdate = false
                     pendingReadyAck = false
                     return nil
                 }
@@ -2142,17 +2384,23 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     pendingFullRestart = false
                     pendingHotUpdate = false
                     pendingPrivacyUpdate = false
+                    pendingCursorUpdate = false
                     pendingReadyAck = false
                     return (.fullRestart, currentParams, privacyToggleEpoch)
                 }
                 if pendingHotUpdate {
                     pendingHotUpdate = false
+                    pendingCursorUpdate = false
                     pendingReadyAck = false
                     return (.hotUpdate, currentParams, privacyToggleEpoch)
                 }
                 if pendingPrivacyUpdate {
                     pendingPrivacyUpdate = false
                     return (.privacyOnly, currentParams, privacyToggleEpoch)
+                }
+                if pendingCursorUpdate {
+                    pendingCursorUpdate = false
+                    return (.cursorOnly, currentParams, privacyToggleEpoch)
                 }
                 if pendingReadyAck {
                     pendingReadyAck = false
@@ -2174,6 +2422,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     p["configSeq"] = currentParams.configSeq
                     p["bitrate"] = currentParams.bitrate
                     p["privacy"] = privacyCurtain.isEnabled
+                    p["hideCursor"] = appliedParams?.hideCursor ?? currentParams.hideCursor
                     guard let jsonData = try? JSONSerialization.data(withJSONObject: p, options: []) else { return }
                     lastReadyPayload = p
                     hasEmittedReady = true
@@ -2185,6 +2434,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 }
             case .privacyOnly:
                 await applyPrivacyToggleAsync(enabled: params.privacy, myPrivacyEpoch: stepPrivacyEpoch)
+            case .cursorOnly:
+                await applyHideCursorUpdateAsync(hidden: params.hideCursor)
             case .hotUpdate:
                 switch await tryHotUpdateCaptureAsync(params: params) {
                 case .applied:
@@ -2258,6 +2509,91 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             privacyCurtain.syncDesiredState(privacy: enabled, epoch: privacyToggleEpoch)
         }
         scheduleReconfigure(privacyUpdate: true)
+    }
+
+    func setHideCursor(_ hidden: Bool) {
+        let shouldSchedule: Bool = stateLock.withLock {
+            if isStopping || currentParams.audioOnly { return false }
+            let changed = (currentParams.hideCursor != hidden) || ((appliedParams?.hideCursor ?? !hidden) != hidden)
+            currentParams.hideCursor = hidden
+            return changed
+        }
+        if shouldSchedule {
+            scheduleReconfigure(cursorUpdate: true)
+        }
+    }
+
+    private func syncCursorMonitor(active: Bool, emitImmediately: Bool = true) {
+        if !active {
+            cursorMonitor.stop()
+            return
+        }
+        cursorMonitor.setActive(true, emitImmediately: emitImmediately) { [weak self] shape in
+            guard let self else { return }
+            self.stateLock.withLock {
+                guard !self.isStopping,
+                      self.stream != nil,
+                      !self.currentParams.audioOnly,
+                      (self.appliedParams?.hideCursor ?? false) else {
+                    return
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: ["type": "cursor", "shape": shape], options: []) {
+                    writeFrame(type: 0x01, body: data)
+                }
+            }
+        }
+    }
+
+    private func applyHideCursorUpdateAsync(hidden: Bool) async {
+        let snap: (SCStream, StreamParams, Int, Int)? = stateLock.withLock {
+            guard !isStopping,
+                  !currentParams.audioOnly,
+                  let s = stream,
+                  encodeWidth > 0,
+                  encodeHeight > 0 else {
+                return nil
+            }
+            var cfgParams = appliedParams ?? currentParams
+            cfgParams.hideCursor = hidden
+            return (s, cfgParams, encodeWidth, encodeHeight)
+        }
+        guard let (scStream, cfgParams, targetW, targetH) = snap else { return }
+
+        cancelStillRefinement()
+        let config = makeStreamConfiguration(params: cfgParams, targetW: targetW, targetH: targetH)
+        do {
+            try await scStream.updateConfiguration(config)
+        } catch {
+            let needFallbackRestart: Bool = stateLock.withLock {
+                guard !isStopping, self.stream === scStream else { return false }
+                let actualHidden = self.appliedParams?.hideCursor ?? false
+                if let data = try? JSONSerialization.data(withJSONObject: ["type": "cursor_mode", "hidden": actualHidden], options: []) {
+                    writeFrame(type: 0x01, body: data)
+                }
+                if actualHidden != self.currentParams.hideCursor {
+                    self.pendingFullRestart = true
+                    return true
+                }
+                return false
+            }
+            if needFallbackRestart {
+                syncCursorMonitor(active: false)
+            }
+            return
+        }
+
+        let appliedOK: Bool = stateLock.withLock {
+            guard !isStopping, self.stream === scStream else { return false }
+            self.appliedParams?.hideCursor = hidden
+            self.lastReadyPayload?["hideCursor"] = hidden
+            if let data = try? JSONSerialization.data(withJSONObject: ["type": "cursor_mode", "hidden": hidden], options: []) {
+                writeFrame(type: 0x01, body: data)
+            }
+            return true
+        }
+        if appliedOK {
+            syncCursorMonitor(active: hidden, emitImmediately: true)
+        }
     }
 
     private func applyPrivacyToggleAsync(enabled: Bool, myPrivacyEpoch: UInt64) async {
@@ -2415,11 +2751,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             pendingFullRestart = false
             pendingHotUpdate = false
             pendingPrivacyUpdate = false
+            pendingCursorUpdate = false
             pendingReadyAck = false
             return (false, wasActive)
         }
         guard !alreadyStopping else { return }
 
+        cursorMonitor.stop()
         unregisterDisplayLifecycleObservers()
         Task {
             self.privacyCurtain.teardownSafely(wasActive: curtainWasActive, lockIfActive: true)
@@ -2443,6 +2781,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if out.audioOnly {
             out.audio = true
             out.virtualDisplay = false
+            out.hideCursor = false
         }
         out.virtualWidth = max(320, min(2560, out.virtualWidth))
         out.virtualHeight = max(320, min(2560, out.virtualHeight))
@@ -2451,6 +2790,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func stopInternal() async {
+        cursorMonitor.stop()
         cancelStillRefinement()
         cancelDropRetry()
         let oldStream: SCStream? = stateLock.withLock {
@@ -2676,11 +3016,20 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     targetH: targetH
                 )
             }
+            syncCursorMonitor(active: params.hideCursor && !params.audioOnly, emitImmediately: true)
             return .applied
         } catch {
             let stillActive: Bool = stateLock.withLock { !isStopping && self.stream === scStream }
             return stillActive ? .fallbackFullRestart : .abortedByStreamStop
         }
+    }
+
+    private func authoritativeDisplayFrame(for display: SCDisplay) -> CGRect {
+        let cg = CGDisplayBounds(display.displayID)
+        if cg.width > 1 && cg.height > 1 {
+            return cg
+        }
+        return display.frame
     }
 
     private func emitReadyJSON(
@@ -2696,7 +3045,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     ) {
         let activeVID = virtualDisplay.activeDisplayID
         let displayMetas: [[String: Any]] = displays.enumerated().map { idx, d in
-            let f = d.frame
+            let f = authoritativeDisplayFrame(for: d)
             let isBuiltIn = CGDisplayIsBuiltin(d.displayID) != 0
             let isVirtual = (activeVID != 0 && d.displayID == activeVID)
             let label = isVirtual ? "手机专属虚拟屏 (Beta)" : (isBuiltIn ? "Mac 内置屏幕" : "外接显示器 \(idx + 1)")
@@ -2725,7 +3074,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         guard let (effectiveSeq, effectiveBitrate) = seqAndBitrate else { return }
 
-        let frame = targetDisplay.frame
+        let frame = authoritativeDisplayFrame(for: targetDisplay)
         stateLock.withLock {
             // Atomically verify stream liveness AND read privacyCurtain.isEnabled under stateLock right
             // before enqueuing ready onto stdoutWriteQueue — preventing both stale ready after didStopWithError
@@ -2738,6 +3087,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 "audio": params.audio,
                 "audioOnly": params.audioOnly,
                 "privacy": privacyCurtain.isEnabled,
+                "hideCursor": params.hideCursor && !params.audioOnly,
                 "virtualDisplayActive": isVirtualActive,
                 "virtualDisplayId": isVirtualActive ? targetDisplay.displayID : 0,
                 "displayId": targetDisplay.displayID,
@@ -2767,6 +3117,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 pendingFullRestart = false
                 pendingHotUpdate = false
                 pendingPrivacyUpdate = false
+                pendingCursorUpdate = false
                 pendingReadyAck = false
                 if !isStopping {
                     powerGuard.beginStreaming(audioOnly: currentParams.audioOnly, suppressDisplayWake: currentParams.privacy)
@@ -2810,7 +3161,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let isVirtualDisplaySynced: ([SCDisplay]) -> Bool = { list in
                 guard virtualID != 0 else { return true }
                 guard let matched = list.first(where: { $0.displayID == virtualID }) else { return false }
-                return abs(matched.frame.width - expectedBounds.width) <= 2
+                return abs(matched.frame.origin.x - expectedBounds.origin.x) <= 2
+                    && abs(matched.frame.origin.y - expectedBounds.origin.y) <= 2
+                    && abs(matched.frame.width - expectedBounds.width) <= 2
                     && abs(matched.frame.height - expectedBounds.height) <= 2
             }
             if !isVirtualDisplaySynced(content.displays) {
@@ -3086,6 +3439,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 targetW: targetW,
                 targetH: targetH
             )
+            syncCursorMonitor(active: params.hideCursor && !params.audioOnly, emitImmediately: true)
         } catch {
             let msg = error.localizedDescription
             switch classifyStreamError(error) {
@@ -3697,6 +4051,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         oldRefineWork?.cancel()
         oldDropWork?.cancel()
+        if case .ignore = decision {
+            return
+        }
+        cursorMonitor.stop()
 
         switch decision {
         case .ignore:
@@ -3746,6 +4104,8 @@ while i < args.count {
         initialParams.audio = true
     case "--privacy":
         initialParams.privacy = true
+    case "--hide-cursor":
+        initialParams.hideCursor = true
     case "--virtual-display":
         initialParams.virtualDisplay = true
     case "--virtual-width":
@@ -3816,6 +4176,12 @@ DispatchQueue.global(qos: .userInteractive).async {
             if let enabled = obj["enabled"] as? Bool {
                 streamer.setPrivacyEnabled(enabled)
             }
+        case "cursor":
+            if let hide = obj["hide"] as? Bool {
+                streamer.setHideCursor(hide)
+            } else if let enabled = obj["enabled"] as? Bool {
+                streamer.setHideCursor(enabled)
+            }
         case "config":
             // Atomically patch ScreenStreamer's live currentParams under a single stateLock acquisition
             // so concurrent internal updates (e.g. privacy fail-closed on blackout loss) are never overwritten.
@@ -3827,6 +4193,7 @@ DispatchQueue.global(qos: .userInteractive).async {
                 if let b = obj["bitrate"] as? NSNumber { next.bitrate = b.intValue }
                 if let a = obj["audio"] as? Bool { next.audio = a }
                 if let p = obj["privacy"] as? Bool { next.privacy = p }
+                if let hc = obj["hideCursor"] as? Bool { next.hideCursor = hc }
                 if let vd = obj["virtual"] as? Bool { next.virtualDisplay = vd }
                 if let vw = obj["virtualWidth"] as? NSNumber { next.virtualWidth = vw.intValue }
                 if let vh = obj["virtualHeight"] as? NSNumber { next.virtualHeight = vh.intValue }

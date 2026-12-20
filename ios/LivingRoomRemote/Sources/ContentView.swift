@@ -122,6 +122,7 @@ struct ContentView: View {
             .padding(.horizontal, 14)
             .padding(.top, 8)
             .padding(.bottom, 12)
+            .ignoresSafeArea(.keyboard)
 
             // Floating Volume HUD
             if showVolumeHUD {
@@ -236,6 +237,9 @@ struct ContentView: View {
         }
         .fullScreenCover(isPresented: $showScreenShare, onDismiss: {
             handoffAudioToScreen = false
+            #if !targetEnvironment(macCatalyst)
+            OrientationLock.shared.ensurePortraitAfterCoverDismiss()
+            #endif
         }) {
             ScreenShareView(initialAudioEnabled: handoffAudioToScreen)
                 .environmentObject(client)

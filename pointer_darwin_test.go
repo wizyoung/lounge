@@ -79,6 +79,41 @@ func TestOnlineDisplayBoundsAndMultiMonitorClamp(t *testing.T) {
 	}
 }
 
+func TestClampPointerAbsWithRects(t *testing.T) {
+	phys := cgRect{Origin: cursorPoint{0, 0}, Size: cgSize{1512, 982}}
+	virt := cgRect{Origin: cursorPoint{1512, 0}, Size: cgSize{720, 1440}}
+	online := []cgRect{phys, virt}
+	fallback := mygo.Rectangle{X: 0, Y: 0, Width: 1512, Height: 982}
+
+	// 1. Click inside currently locked display passes through untouched.
+	if got := clampPointerAbsWithRects(cursorPoint{400, 300}, phys, true, online, fallback); got != (cursorPoint{400, 300}) {
+		t.Fatalf("locked display click mismatch: got %+v", got)
+	}
+	// 1b. Fractional right-edge click inside locked physical display (1511.8) clamps to physical maxX (1511)
+	// so math.Round never overflows to 1512 on the adjacent virtual display.
+	if got := clampPointerAbsWithRects(cursorPoint{1511.8, 400}, phys, true, online, fallback); got != (cursorPoint{1511, 400}) {
+		t.Fatalf("locked right-edge fractional click leaked: got %+v want {1511, 400}", got)
+	}
+	// 2. Click on newly activated virtual display (including left edge x=1512/1513!) while lockedDisplayID
+	// is still stale on physical display must stay on virtual display, NOT clamp back to 1511.
+	for _, virtTap := range []cursorPoint{{1512, 400}, {1513, 400}, {1872, 1120}} {
+		if got := clampPointerAbsWithRects(virtTap, phys, true, online, fallback); got != virtTap {
+			t.Fatalf("virtual display click was wrongly clamped to stale physical lock: got %+v want %+v", got, virtTap)
+		}
+	}
+	// 2b. Click at/past right edge of virtual display (2231.9 or 2232.0) clamps to virtual maxX (2231),
+	// NOT back to the stale locked physical display (1511).
+	for _, virtEdge := range []cursorPoint{{2231.9, 500}, {2232.0, 500}} {
+		if got := clampPointerAbsWithRects(virtEdge, phys, true, online, fallback); got != (cursorPoint{2231, 500}) {
+			t.Fatalf("virtual right-edge clamp mismatch for %+v: got %+v want {2231, 500}", virtEdge, got)
+		}
+	}
+	// 3. Out-of-bounds jitter beyond all online displays still clamps cleanly to locked display edge.
+	if got := clampPointerAbsWithRects(cursorPoint{300, 1200}, phys, true, online, fallback); got != (cursorPoint{300, 981}) {
+		t.Fatalf("out-of-bounds clamp mismatch: got %+v want {300, 981}", got)
+	}
+}
+
 func TestCoreAudioHDMIPassthroughPrivateMuteRoundTrip(t *testing.T) {
 	origDev, ok := defaultOutputDeviceID()
 	if !ok {
@@ -680,5 +715,178 @@ func TestRemoteWSDisplayLockAndCountOnReconnect(t *testing.T) {
 	smoothPointer.mu.Unlock()
 	if id != 123 || c.Snapshot().RemoteClients != 1 {
 		t.Fatalf("live second WS after first cleanup: lock=%d clients=%d (want lock=123 clients=1)", id, c.Snapshot().RemoteClients)
+	}
+}
+
+func TestPointerAbsSeqOrderingWrapAndMouseButtons(t *testing.T) {
+	// 1) Verify mouse button mappings for left/right/middle/back/forward
+	cases := []struct {
+		btn      string
+		wantDown uint32
+		wantUp   uint32
+		wantNum  uint32
+		wantOK   bool
+	}{
+		{"left", 1, 2, 0, true},
+		{"", 1, 2, 0, true},
+		{"right", 3, 4, 1, true},
+		{"middle", 25, 26, 2, true},
+		{"back", 25, 26, 3, true},
+		{"forward", 25, 26, 4, true},
+		{"unknown", 0, 0, 0, false},
+	}
+	for _, tc := range cases {
+		d, u, num, ok := resolveMouseClickEventTypes(tc.btn)
+		if d != tc.wantDown || u != tc.wantUp || num != tc.wantNum || ok != tc.wantOK {
+			t.Fatalf("resolveMouseClickEventTypes(%q) = (%d,%d,%d,%v), want (%d,%d,%d,%v)",
+				tc.btn, d, u, num, ok, tc.wantDown, tc.wantUp, tc.wantNum, tc.wantOK)
+		}
+	}
+
+	// 2) Verify monotonic uint32 seq ordering, wrap-around, staleness reset, and click watermark advance
+	smoothPointer.mu.Lock()
+	smoothPointer.absSeqBySession = nil
+	t0 := time.Now()
+	const sess uint64 = 9001
+
+	if !acceptPointerAbsSeqLocked(sess, 0, true, t0) {
+		t.Fatal("legacy seq=0 move must always be accepted")
+	}
+	if !acceptPointerAbsSeqLocked(sess, 10, true, t0) {
+		t.Fatal("first sequenced move (seq=10) should be accepted")
+	}
+	if acceptPointerAbsSeqLocked(sess, 10, true, t0.Add(5*time.Millisecond)) {
+		t.Fatal("duplicate seq=10 move should be dropped")
+	}
+	if acceptPointerAbsSeqLocked(sess, 9, true, t0.Add(10*time.Millisecond)) {
+		t.Fatal("out-of-order seq=9 move should be dropped")
+	}
+	if !acceptPointerAbsSeqLocked(sess, 12, false, t0.Add(15*time.Millisecond)) {
+		t.Fatal("click with seq=12 should be accepted")
+	}
+	if acceptPointerAbsSeqLocked(sess, 11, true, t0.Add(20*time.Millisecond)) {
+		t.Fatal("delayed move seq=11 after click seq=12 should be dropped")
+	}
+	// Click arriving slightly out of order must STILL be accepted (never drop clicks!) without regressing watermark.
+	if !acceptPointerAbsSeqLocked(sess, 11, false, t0.Add(25*time.Millisecond)) {
+		t.Fatal("non-move click must never be dropped even if seq < lastSeq")
+	}
+	if smoothPointer.absSeqBySession[sess].seq != 12 {
+		t.Fatalf("out-of-order click regressed watermark to %d, want 12", smoothPointer.absSeqBySession[sess].seq)
+	}
+	// uint32 wrap-around across 0xFFFFFFFF -> 1
+	smoothPointer.absSeqBySession[sess] = absSeqEntry{seq: 0xFFFFFFFF, at: t0.Add(30 * time.Millisecond)}
+	if !acceptPointerAbsSeqLocked(sess, 1, true, t0.Add(35*time.Millisecond)) {
+		t.Fatal("wrap-around seq=1 after 0xFFFFFFFF should be accepted")
+	}
+	if acceptPointerAbsSeqLocked(sess, 0xFFFFFFFF, true, t0.Add(40*time.Millisecond)) {
+		t.Fatal("pre-wrap seq=0xFFFFFFFF after wrap to 1 should be dropped")
+	}
+	// Freshness window (>2s) resets sequence cleanly after client restart
+	if !acceptPointerAbsSeqLocked(sess, 1, true, t0.Add(3*time.Second)) {
+		t.Fatal("seq=1 after >2s idle should be accepted")
+	}
+	smoothPointer.mu.Unlock()
+
+	// Session disconnect cleanup removes the entry cleanly
+	releaseHeldPointerStateForSession(sess)
+	smoothPointer.mu.Lock()
+	_, stillThere := smoothPointer.absSeqBySession[sess]
+	smoothPointer.mu.Unlock()
+	if stillThere {
+		t.Fatal("releaseHeldPointerStateForSession did not clean up absSeqBySession entry")
+	}
+}
+
+func TestPointerAbsConcurrentSeqNoBackwardPost(t *testing.T) {
+	if err := loadPointer(); err != nil {
+		t.Fatal(err)
+	}
+	origPost := quartz.post
+	origWarp := quartz.warpCursor
+	origAllowed := permCache.allowed.Load()
+	origChecked := permCache.checkedUnixNano.Load()
+	t.Cleanup(func() {
+		quartz.post = origPost
+		quartz.warpCursor = origWarp
+		permCache.allowed.Store(origAllowed)
+		permCache.checkedUnixNano.Store(origChecked)
+	})
+
+	permCache.allowed.Store(true)
+	permCache.checkedUnixNano.Store(time.Now().Add(time.Minute).UnixNano())
+	quartz.warpCursor = func(cursorPoint) int32 { return 0 }
+
+	bounds := mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080}
+	for iter := 0; iter < 30; iter++ {
+		var mu sync.Mutex
+		var postedX []float64
+		startGate := make(chan struct{})
+		entered100 := make(chan struct{}, 1)
+
+		quartz.post = func(_ uint32, ev uintptr) {
+			pt := quartz.location(ev)
+			if pt.X == 100 {
+				select {
+				case entered100 <- struct{}{}:
+				default:
+				}
+				// Slow down seq=100 posting to aggressively expose any unlock-before-post race.
+				time.Sleep(4 * time.Millisecond)
+			}
+			mu.Lock()
+			postedX = append(postedX, pt.X)
+			mu.Unlock()
+		}
+
+		sess := uint64(0) // sessionGen=0 bypasses active input session lookup
+		smoothPointer.mu.Lock()
+		smoothPointer.absSeqBySession = nil
+		smoothPointer.dragging = false
+		smoothPointer.dragGen = 0
+		smoothPointer.lockedDisplayID = 0
+		smoothPointer.mu.Unlock()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			if err := postPointer(Command{Kind: "pointer-abs", Value: "move", DX: 100, DY: 100, Seq: 100, sessionGen: sess}, bounds); err != nil {
+				t.Errorf("seq=100 failed: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			// Alternate tight overlap and post-entry overlap across iterations
+			if iter%2 == 0 {
+				select {
+				case <-entered100:
+				case <-time.After(2 * time.Millisecond):
+				}
+			}
+			if err := postPointer(Command{Kind: "pointer-abs", Value: "move", DX: 200, DY: 200, Seq: 101, sessionGen: sess}, bounds); err != nil {
+				t.Errorf("seq=101 failed: %v", err)
+			}
+		}()
+		close(startGate)
+		wg.Wait()
+
+		mu.Lock()
+		seen200 := false
+		for _, x := range postedX {
+			if x == 200 {
+				seen200 = true
+			} else if x == 100 && seen200 {
+				mu.Unlock()
+				t.Fatalf("iter %d: backward Quartz post detected! postedX=%v (seq=100 posted after seq=101)", iter, postedX)
+			}
+		}
+		if len(postedX) == 0 || postedX[len(postedX)-1] != 200 {
+			mu.Unlock()
+			t.Fatalf("iter %d: final cursor X must be 200 (seq=101), got postedX=%v", iter, postedX)
+		}
+		mu.Unlock()
 	}
 }

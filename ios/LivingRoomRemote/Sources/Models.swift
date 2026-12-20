@@ -77,6 +77,7 @@ struct TVState: Codable, Equatable {
     var wallpapers: [WallpaperItem]? = nil
     var remoteClients: Int = 0
     var pointerReady: Bool = true
+    var extendedMouseButtons: Bool? = nil
     var screenRecordingReady: Bool? = nil
     var screenSharingReady: Bool? = nil
     var hostName: String? = nil
@@ -190,6 +191,7 @@ struct RemoteCommand: Encodable {
     var value: String = ""
     var dx: Double? = nil
     var dy: Double? = nil
+    var seq: UInt32? = nil
     var target: String? = nil
     var submit: Bool? = nil
     var source: Source? = nil

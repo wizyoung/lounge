@@ -15,11 +15,12 @@ import (
 
 const remoteUDPPort = 47832
 
-// Binary UDP pointer protocol (fixed 17-byte datagram for <2ms 120Hz native iOS trackpad):
+// Binary UDP pointer protocol (17-byte base datagram, optional 4-byte BE uint32 seq for opcode 12):
 //   [0..7]   8-byte token digest prefix = sha256(token)[:8]
-//   [8]      opcode: 1=move, 2=scroll, 3=click, 4=center
-//   [9..12]  float32 big-endian dx (or click button: 0=left, 1=right, 2=double)
+//   [8]      opcode: 1=move, 2=scroll, 3=click, 4=center, ..., 12=pointer-abs move
+//   [9..12]  float32 big-endian dx (or click button: 0=left, 1=right, 2=double, 3=middle, 4=back, 5=forward)
 //   [13..16] float32 big-endian dy
+//   [17..20] optional uint32 big-endian monotonic seq (opcode 12 out-of-order drop)
 type UDPPointerServer struct {
 	controller *Controller
 	conn       *net.UDPConn
@@ -157,6 +158,12 @@ func dispatchBinaryPointerPacketWithSession(controller *Controller, expected [8]
 			btn = "right"
 		case 2:
 			btn = "double"
+		case 3:
+			btn = "middle"
+		case 4:
+			btn = "back"
+		case 5:
+			btn = "forward"
 		}
 		_, _ = controller.Send(Command{Kind: "pointer-click", Value: btn, sessionGen: sessionGen})
 	case 4: // center
@@ -175,8 +182,12 @@ func dispatchBinaryPointerPacketWithSession(controller *Controller, expected [8]
 		_, _ = controller.Send(Command{Kind: "dock-swipe", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
 	case 11: // pinch-zoom (2-finger native macOS Magnify gesture: v1 = deltaMag, v2 = phase 1/2/4/8)
 		_, _ = controller.Send(Command{Kind: "pinch-zoom", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
-	case 12: // pointer-abs hover move (120Hz absolute cursor move for Mac-to-Mac direct mouse control)
-		_, _ = controller.Send(Command{Kind: "pointer-abs", Value: "move", DX: float64(v1), DY: float64(v2), sessionGen: sessionGen})
+	case 12: // pointer-abs hover move (120Hz absolute cursor move; optional 4-byte trailing uint32 BE seq)
+		var seq uint32
+		if len(buf) >= 21 {
+			seq = binary.BigEndian.Uint32(buf[17:21])
+		}
+		_, _ = controller.Send(Command{Kind: "pointer-abs", Value: "move", DX: float64(v1), DY: float64(v2), Seq: seq, sessionGen: sessionGen})
 	default:
 		return false
 	}

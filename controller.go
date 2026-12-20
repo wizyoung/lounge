@@ -70,6 +70,7 @@ type State struct {
 	Wallpapers        []Wallpaper   `json:"wallpapers"`
 	RemoteClients        int           `json:"remoteClients"`
 	PointerReady         bool          `json:"pointerReady"`
+	ExtendedMouseButtons bool          `json:"extendedMouseButtons,omitempty"`
 	ScreenRecordingReady bool          `json:"screenRecordingReady"`
 	ScreenSharingReady   bool          `json:"screenSharingReady"`
 	HostName             string        `json:"hostName"`
@@ -109,6 +110,7 @@ type Command struct {
 	Submit     bool     `json:"submit,omitempty"`
 	Source     *Source  `json:"source,omitempty"`
 	Order      []string `json:"order,omitempty"`
+	Seq        uint32   `json:"seq,omitempty"`
 	sessionGen uint64
 }
 
@@ -178,6 +180,7 @@ func newController(cfgPath string) *Controller {
 			Volume:               vol,
 			Muted:                muted,
 			PointerReady:         pointerPermission(),
+			ExtendedMouseButtons: true,
 			ScreenRecordingReady: screenRecordingGranted(),
 			ScreenSharingReady:   screenSharingPortReady(),
 			HostName:             hostName,
@@ -718,7 +721,9 @@ func (c *Controller) sendFast(cmd Command) (State, error) {
 			math.Abs(cmd.DX) > 2400 || math.Abs(cmd.DY) > 2400 {
 			return State{}, errors.New("无效的移动距离")
 		}
-		if cmd.Kind == "pointer-click" && cmd.Value != "left" && cmd.Value != "right" && cmd.Value != "double" {
+		if cmd.Kind == "pointer-click" &&
+			cmd.Value != "left" && cmd.Value != "right" && cmd.Value != "double" &&
+			cmd.Value != "middle" && cmd.Value != "back" && cmd.Value != "forward" {
 			return State{}, errors.New("无效的鼠标按键")
 		}
 	case "key":

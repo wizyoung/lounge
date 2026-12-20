@@ -434,6 +434,7 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	audioEnabled := audioOnly || q.Get("audio") == "1" || strings.EqualFold(q.Get("audio"), "true")
 	muteMac := q.Get("muteMac") != "0" && !strings.EqualFold(q.Get("muteMac"), "false")
 	privacyEnabled := !audioOnly && (q.Get("privacy") == "1" || strings.EqualFold(q.Get("privacy"), "true"))
+	hideCursorEnabled := !audioOnly && (q.Get("hideCursor") == "1" || strings.EqualFold(q.Get("hideCursor"), "true"))
 	virtualEnabled := !audioOnly && (q.Get("virtual") == "1" || strings.EqualFold(q.Get("virtual"), "true"))
 	virtualW := parseIntClamp(q.Get("vw"), 540, 320, 2560)
 	virtualH := parseIntClamp(q.Get("vh"), 1080, 320, 2560)
@@ -495,6 +496,9 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	}
 	if privacyEnabled {
 		args = append(args, "--privacy")
+	}
+	if hideCursorEnabled {
+		args = append(args, "--hide-cursor")
 	}
 	if virtualEnabled {
 		args = append(args,
@@ -620,11 +624,13 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer shutdown()
 
-	// 3-lane strict-priority outbound queues:
-	//   ctrlCh  (0x01/0x02/0x04): highest priority, never dropped
-	//   audioCh (0x05):           strictly prioritized ahead of video; NEVER dropped by video keyframes!
-	//   videoCh (0x03):           bounded low-latency queue with AIMD congestion control
+	// 4-lane strict-priority outbound queues:
+	//   ctrlCh   (0x01/0x02/0x04): highest priority, never dropped
+	//   cursorCh (0x01 cursor):    coalesced 1-slot latest cursor shape (never blocks stdout or ctrlCh)
+	//   audioCh  (0x05):           strictly prioritized ahead of video; NEVER dropped by video keyframes!
+	//   videoCh  (0x03):           bounded low-latency queue with AIMD congestion control
 	ctrlCh := make(chan []byte, 24)
+	cursorCh := make(chan []byte, 1)
 	audioCh := make(chan []byte, 48)
 	videoCh := make(chan []byte, 12)
 	readerDone := make(chan struct{})
@@ -881,6 +887,7 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 			msgType := payload[0]
 			if msgType == 0x01 || msgType == 0x02 || msgType == 0x04 {
 				staleCtrl := false
+				isCursorShape := false
 				if msgType == 0x01 && len(payload) > 2 {
 					var ctrlMeta struct {
 						Type                 string `json:"type"`
@@ -889,36 +896,12 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 						VirtualDisplayActive bool   `json:"virtualDisplayActive"`
 						VirtualDisplayID     uint32 `json:"virtualDisplayId"`
 					}
-					if json.Unmarshal(payload[1:], &ctrlMeta) == nil && !audioOnly {
-						switch ctrlMeta.Type {
-						case "ready":
-							if ctrlMeta.ConfigSeq < myLastConfigSeq.Load() {
-								staleCtrl = true
-								break
-							}
-							screenStreamState.mu.Lock()
-							if screenStreamState.activeGen == myStreamGen && !screenStreamState.closing {
-								if ctrlMeta.ConfigSeq < screenStreamState.lastConfigSeq {
-									staleCtrl = true
-									screenStreamState.mu.Unlock()
-									break
-								}
-								if ctrlMeta.VirtualDisplayActive && ctrlMeta.VirtualDisplayID > 0 {
-									if !screenStreamState.explicitVirtualOff {
-										screenStreamState.wantVirtual = true
-										screenStreamState.virtualEpoch++
-										setActiveVirtualDisplayForFollow(ctrlMeta.VirtualDisplayID)
-									}
-								} else {
-									screenStreamState.wantVirtual = false
-									screenStreamState.virtualEpoch++
-									setActiveVirtualDisplayForFollow(0)
-									restoreMovedVirtualWindows()
-								}
-							}
-							screenStreamState.mu.Unlock()
-						case "virtual_notice":
-							if !ctrlMeta.Ok {
+					if json.Unmarshal(payload[1:], &ctrlMeta) == nil {
+						if ctrlMeta.Type == "cursor" {
+							isCursorShape = true
+						} else if !audioOnly {
+							switch ctrlMeta.Type {
+							case "ready":
 								if ctrlMeta.ConfigSeq < myLastConfigSeq.Load() {
 									staleCtrl = true
 									break
@@ -930,17 +913,61 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 										screenStreamState.mu.Unlock()
 										break
 									}
-									screenStreamState.wantVirtual = false
-									screenStreamState.virtualEpoch++
-									setActiveVirtualDisplayForFollow(0)
-									restoreMovedVirtualWindows()
+									if ctrlMeta.VirtualDisplayActive && ctrlMeta.VirtualDisplayID > 0 {
+										if !screenStreamState.explicitVirtualOff {
+											screenStreamState.wantVirtual = true
+											screenStreamState.virtualEpoch++
+											setActiveVirtualDisplayForFollow(ctrlMeta.VirtualDisplayID)
+										}
+									} else {
+										screenStreamState.wantVirtual = false
+										screenStreamState.virtualEpoch++
+										setActiveVirtualDisplayForFollow(0)
+										restoreMovedVirtualWindows()
+									}
 								}
 								screenStreamState.mu.Unlock()
+							case "virtual_notice":
+								if !ctrlMeta.Ok {
+									if ctrlMeta.ConfigSeq < myLastConfigSeq.Load() {
+										staleCtrl = true
+										break
+									}
+									screenStreamState.mu.Lock()
+									if screenStreamState.activeGen == myStreamGen && !screenStreamState.closing {
+										if ctrlMeta.ConfigSeq < screenStreamState.lastConfigSeq {
+											staleCtrl = true
+											screenStreamState.mu.Unlock()
+											break
+										}
+										screenStreamState.wantVirtual = false
+										screenStreamState.virtualEpoch++
+										setActiveVirtualDisplayForFollow(0)
+										restoreMovedVirtualWindows()
+									}
+									screenStreamState.mu.Unlock()
+								}
 							}
 						}
 					}
 				}
 				if staleCtrl {
+					continue
+				}
+				if isCursorShape {
+					// Always coalesce to the latest cursor shape without ever blocking stdout or ctrlCh.
+					select {
+					case cursorCh <- payload:
+					default:
+						select {
+						case <-cursorCh:
+						default:
+						}
+						select {
+						case cursorCh <- payload:
+						default:
+						}
+					}
 					continue
 				}
 				select {
@@ -1053,6 +1080,8 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				MuteMac       *bool  `json:"muteMac"`
 				Audio         *bool  `json:"audio"`
 				Privacy       *bool  `json:"privacy"`
+				HideCursor    *bool  `json:"hideCursor"`
+				Hide          *bool  `json:"hide"`
 				Virtual       *bool  `json:"virtual"`
 				VirtualWidth  int    `json:"virtualWidth"`
 				VirtualHeight int    `json:"virtualHeight"`
@@ -1076,6 +1105,20 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 					"enabled": req.Enabled,
 				})
 				sendHelperCmd(clean)
+			case "cursor":
+				if !audioOnly {
+					hideVal := req.Enabled
+					if req.Hide != nil {
+						hideVal = *req.Hide
+					} else if req.HideCursor != nil {
+						hideVal = *req.HideCursor
+					}
+					clean, _ := json.Marshal(map[string]any{
+						"cmd":  "cursor",
+						"hide": hideVal,
+					})
+					sendHelperCmd(clean)
+				}
 			case "audio":
 				wantMute := req.Enabled
 				if req.MuteMac != nil {
@@ -1121,6 +1164,9 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 				}
 				if req.Privacy != nil {
 					m["privacy"] = *req.Privacy
+				}
+				if req.HideCursor != nil && !audioOnly {
+					m["hideCursor"] = *req.HideCursor
 				}
 				if !audioOnly {
 					screenStreamState.mu.Lock()
@@ -1263,6 +1309,16 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 
+		// Priority 1.5: Coalesced latest cursor shape (tiny ~35B JSON, 0ms responsiveness)
+		select {
+		case payload := <-cursorCh:
+			if !writePacket(payload) {
+				return
+			}
+			continue
+		default:
+		}
+
 		// Priority 2: Tiny 21ms AAC audio frames (0x05) ALWAYS jump ahead of queued video frames!
 		select {
 		case payload := <-audioCh:
@@ -1273,9 +1329,13 @@ func (rs *RemoteServer) handleScreenWS(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 
-		// Priority 3: Block waiting for any channel (or video frame when ctrl+audio are clear)
+		// Priority 3: Block waiting for any channel (or video frame when ctrl+cursor+audio are clear)
 		select {
 		case payload := <-ctrlCh:
+			if !writePacket(payload) {
+				return
+			}
+		case payload := <-cursorCh:
 			if !writePacket(payload) {
 				return
 			}

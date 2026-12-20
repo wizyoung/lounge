@@ -1367,6 +1367,7 @@ struct LiveMacTextView: UIViewRepresentable {
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onComposingChange: (String) -> Void
+    var onDismissRequested: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -1402,34 +1403,45 @@ struct LiveMacTextView: UIViewRepresentable {
     func updateUIView(_ uiView: UITextView, context: Context) {
         context.coordinator.parent = self
         controller?.coordinator = context.coordinator
-        if shouldFocus && !uiView.isFirstResponder {
-            DispatchQueue.main.async {
-                uiView.becomeFirstResponder()
+        if shouldFocus {
+            if !uiView.isFirstResponder && !context.coordinator.dismissalInProgress {
+                context.coordinator.scheduleFocusIfNeeded(for: uiView)
             }
-        } else if !shouldFocus && uiView.isFirstResponder {
-            context.coordinator.flushAndReset()
-            DispatchQueue.main.async {
-                uiView.resignFirstResponder()
+        } else {
+            context.coordinator.dismissalInProgress = false
+            context.coordinator.cancelPendingFocusAndDismiss()
+            if uiView.isFirstResponder {
+                context.coordinator.flushAndReset()
+                DispatchQueue.main.async { [weak uiView, weak coord = context.coordinator] in
+                    guard let uiView, let coord, !coord.parent.shouldFocus else { return }
+                    uiView.resignFirstResponder()
+                }
             }
         }
     }
 
     static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
+        coordinator.markDismantled()
         coordinator.flushNow()
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         static let sentinel = "\u{200B}"
         var parent: LiveMacTextView
+        var dismissalInProgress: Bool = false
         private weak var textView: UITextView?
         private var isMutatingInternally = false
+        private var isDismantled = false
         private var syncedText: String = ""
         private var lastObservedText: String = ""
         private var wasComposing: Bool = false
         private var dictationActive: Bool = false
         private var dictationLikelyUntil: Date = .distantPast
+        private var hasEverFocused: Bool = false
         private var flushWorkItem: DispatchWorkItem?
         private var idleResetWorkItem: DispatchWorkItem?
+        private var pendingFocusWork: DispatchWorkItem?
+        private var pendingDismissWork: DispatchWorkItem?
 
         init(_ parent: LiveMacTextView) {
             self.parent = parent
@@ -1437,6 +1449,36 @@ struct LiveMacTextView: UIViewRepresentable {
 
         func attach(textView: UITextView) {
             self.textView = textView
+        }
+
+        func cancelPendingFocusAndDismiss() {
+            pendingFocusWork?.cancel()
+            pendingFocusWork = nil
+            pendingDismissWork?.cancel()
+            pendingDismissWork = nil
+        }
+
+        func markDismantled() {
+            isDismantled = true
+            dismissalInProgress = false
+            cancelPendingFocusAndDismiss()
+        }
+
+        func scheduleFocusIfNeeded(for uiView: UITextView) {
+            guard !isDismantled, !dismissalInProgress, parent.shouldFocus, !uiView.isFirstResponder else { return }
+            pendingFocusWork?.cancel()
+            let item = DispatchWorkItem { [weak self, weak uiView] in
+                guard let self, let uiView else { return }
+                self.pendingFocusWork = nil
+                guard !self.isDismantled,
+                      !self.dismissalInProgress,
+                      self.parent.shouldFocus,
+                      uiView.window != nil,
+                      !uiView.isFirstResponder else { return }
+                uiView.becomeFirstResponder()
+            }
+            pendingFocusWork = item
+            DispatchQueue.main.async(execute: item)
         }
 
         func noteDictationStarted() {
@@ -1543,6 +1585,38 @@ struct LiveMacTextView: UIViewRepresentable {
             }
             idleResetWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            hasEverFocused = true
+            dismissalInProgress = false
+            pendingDismissWork?.cancel()
+            pendingDismissWork = nil
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            pendingFocusWork?.cancel()
+            pendingFocusWork = nil
+            guard hasEverFocused,
+                  !isDismantled,
+                  parent.shouldFocus,
+                  UIApplication.shared.applicationState == .active else { return }
+            hasEverFocused = false
+            flushNow()
+            guard parent.onDismissRequested != nil else { return }
+            dismissalInProgress = true
+            pendingDismissWork?.cancel()
+            let item = DispatchWorkItem { [weak self, weak textView] in
+                guard let self,
+                      !self.isDismantled,
+                      self.dismissalInProgress,
+                      self.parent.shouldFocus,
+                      textView?.window != nil else { return }
+                self.pendingDismissWork = nil
+                self.parent.onDismissRequested?()
+            }
+            pendingDismissWork = item
+            DispatchQueue.main.async(execute: item)
         }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
