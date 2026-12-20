@@ -218,6 +218,7 @@ data class SavedMacProfile(
   val tcpPort: Int = 47831,
   val udpPort: Int = 47832,
   val token: String = "",
+  val username: String = "",
   val preferUDP: Boolean = true,
 ) {
   val allHosts: List<String>

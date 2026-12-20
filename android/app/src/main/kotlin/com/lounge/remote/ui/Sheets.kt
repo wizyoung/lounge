@@ -57,10 +57,43 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
+import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.lounge.remote.net.ArdCrypto
+import com.lounge.remote.net.MacUnlockException
+import com.lounge.remote.net.MacUnlocker
+import com.lounge.remote.net.SavedPasswordState
+import com.lounge.remote.net.UnlockTargetSnapshot
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lounge.remote.data.PairingParser
@@ -124,6 +157,7 @@ fun ConnectionSheet(
   ModalBottomSheet(
     onDismissRequest = onDismiss,
     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    sheetMaxWidth = Dp.Unspecified,
     containerColor = LoungeColors.CardSurface,
   ) {
     Column(
@@ -411,6 +445,7 @@ fun ChannelsSheet(
   ModalBottomSheet(
     onDismissRequest = onDismiss,
     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    sheetMaxWidth = Dp.Unspecified,
     containerColor = LoungeColors.CardSurface,
   ) {
     Column(
@@ -574,6 +609,7 @@ fun KeyboardSheet(
   ModalBottomSheet(
     onDismissRequest = onDismiss,
     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    sheetMaxWidth = Dp.Unspecified,
     containerColor = LoungeColors.CardSurface,
   ) {
     Column(
@@ -672,6 +708,7 @@ fun KeyboardSheet(
 fun MoreSettingsSheet(
   viewModel: AppViewModel,
   onOpenConnection: () -> Unit,
+  onOpenUnlockMac: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   val remote = viewModel.remote
@@ -692,6 +729,7 @@ fun MoreSettingsSheet(
   ModalBottomSheet(
     onDismissRequest = onDismiss,
     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    sheetMaxWidth = Dp.Unspecified,
     containerColor = LoungeColors.CardSurface,
   ) {
     Column(
@@ -850,7 +888,18 @@ fun MoreSettingsSheet(
           },
           modifier = Modifier.weight(1f),
         ) {
-          Text("设备与配对管理")
+          Text("设备管理")
+        }
+        OutlinedButton(
+          onClick = {
+            onDismiss()
+            onOpenUnlockMac()
+          },
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.size(4.dp))
+          Text("解锁 Mac")
         }
         OutlinedButton(
           onClick = {
@@ -861,8 +910,611 @@ fun MoreSettingsSheet(
         ) {
           Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.size(4.dp))
-          Text("锁定 Mac")
+          Text("锁屏")
         }
+      }
+
+      Spacer(Modifier.height(22.dp))
+    }
+  }
+}
+
+private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+  is FragmentActivity -> this
+  is ContextWrapper -> baseContext.findFragmentActivity()
+  else -> null
+}
+
+/**
+ * Official Apple Screen Sharing (ARD Diffie-Hellman Auth Type 30 / RFB 5900) Mac unlock sheet:
+ * - Supports one-tap fingerprint / face / device PIN unlock via Android Keystore AES-256-GCM vault
+ * - Auto-fills Mac short username from `TVState.macUsername` or saved profile
+ * - Detects macOS 15+ automatic ARD unlock before ever typing password keystrokes
+ * - Supports clamshell zero-bandwidth RFB keepalive & `RestoreMachineState` re-lock detection
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun UnlockMacSheet(
+  viewModel: AppViewModel,
+  onDismiss: () -> Unit,
+) {
+  val remote = viewModel.remote
+  val context = LocalContext.current
+  val view = LocalView.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val scope = rememberCoroutineScope()
+
+  val tvState by remote.state.collectAsState()
+  val activeProfileId by remote.activeProfileId.collectAsState()
+  val activeHost by remote.activeHost.collectAsState()
+  val manuallyDisconnected by remote.manuallyDisconnected.collectAsState()
+  val profiles by remote.profiles.collectAsState()
+  val finalization by viewModel.unlockFinalization.collectAsState()
+  val unlockSuccessSeq by viewModel.unlockSuccessSeq.collectAsState()
+  val activeProfile = remember(profiles, activeProfileId) {
+    profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
+  }
+  val targetHost = remember(activeProfile, activeHost) { remote.unlockTargetHost }
+  val deviceName = remember(activeProfile, tvState.hostName, activeHost) { remote.activeDeviceDisplayName }
+
+  val initialUser = remember(activeProfile?.id, activeProfile?.username, tvState.macUsername) {
+    activeProfile?.username?.trim()?.ifEmpty { null }
+      ?: tvState.macUsername?.trim()?.ifEmpty { null }
+      ?: ""
+  }
+
+  var username by remember(activeProfile?.id) { mutableStateOf(initialUser) }
+  var password by remember { mutableStateOf("") }
+  var passwordVisible by remember { mutableStateOf(false) }
+  var saveToVault by remember { mutableStateOf(true) }
+  var showManualForm by remember(activeProfile?.id) { mutableStateOf(false) }
+  var savedState by remember { mutableStateOf(SavedPasswordState.NONE) }
+  var deviceAuthReady by remember { mutableStateOf(true) }
+  var hardwareBackedKey by remember { mutableStateOf(false) }
+  var resumeRefreshTick by remember { mutableStateOf(0) }
+  var localUnlocking by remember { mutableStateOf(false) }
+  val unlockBusyGuard = remember { AtomicBoolean(false) }
+  var localStatusText by remember { mutableStateOf("") }
+  var localErrorText by remember { mutableStateOf<String?>(null) }
+  var initialSuccessSeq by remember { mutableStateOf(unlockSuccessSeq) }
+
+  val unlocking = localUnlocking || finalization.inProgress
+  val statusText = when {
+    localStatusText.isNotBlank() -> localStatusText
+    finalization.statusText.isNotBlank() -> finalization.statusText
+    else -> ""
+  }
+  val errorText = localErrorText ?: finalization.errorText
+
+  LaunchedEffect(Unit) {
+    viewModel.clearUnlockFinalizationFeedback()
+  }
+
+  LaunchedEffect(unlockSuccessSeq) {
+    if (unlockSuccessSeq != initialSuccessSeq) {
+      initialSuccessSeq = unlockSuccessSeq
+      password = ""
+      view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+      onDismiss()
+    }
+  }
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        resumeRefreshTick += 1
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
+
+  LaunchedEffect(initialUser) {
+    if (username.isBlank() && initialUser.isNotBlank()) {
+      username = initialUser
+    }
+  }
+
+  val cleanUser = username.trim()
+  LaunchedEffect(activeProfile?.id, cleanUser, resumeRefreshTick, finalization.vaultRefreshSeq) {
+    val queriedProfileId = activeProfile?.id
+    val queriedUser = cleanUser
+    val authReady = withContext(Dispatchers.IO) { remote.unlockCredentials.isDeviceAuthAvailable() }
+    val state = if (queriedUser.isNotEmpty()) {
+      withContext(Dispatchers.IO) { remote.unlockCredentials.inspectSavedPassword(queriedProfileId, queriedUser) }
+    } else {
+      SavedPasswordState.NONE
+    }
+    val hwBacked = if (state == SavedPasswordState.AVAILABLE) {
+      withContext(Dispatchers.IO) { remote.unlockCredentials.isKeyHardwareBacked() }
+    } else {
+      false
+    }
+    if (remote.activeProfile?.id != queriedProfileId || username.trim() != queriedUser) return@LaunchedEffect
+    deviceAuthReady = authReady
+    savedState = state
+    hardwareBackedKey = hwBacked
+    if (state == SavedPasswordState.INVALIDATED && errorText == null) {
+      localErrorText = "检测到手机生物识别变更，本地保存的密码已自动重置，请重新输入并保存。"
+    } else if (state == SavedPasswordState.TEMPORARILY_UNAVAILABLE && errorText == null) {
+      localErrorText = "系统安全库暂时不可用，请稍后重试或先在下方手动输入密码。"
+    }
+  }
+  val hasSaved = savedState == SavedPasswordState.AVAILABLE
+
+  suspend fun executeUnlock(
+    target: UnlockTargetSnapshot,
+    user: String,
+    pwd: String,
+    shouldSaveAfter: Boolean,
+    expectedEntryEpoch: Long? = null,
+  ) {
+    if (!remote.isUnlockTargetValid(target)) {
+      throw MacUnlockException.TargetChanged()
+    }
+    val result = MacUnlocker.unlock(
+      host = target.host,
+      port = 5900,
+      username = user,
+      password = pwd,
+      keepAliveIfClamshell = true,
+      requirePinnedAddress = true,
+      verifyTargetBeforeCredentials = {
+        if (!remote.isUnlockTargetValid(target)) {
+          throw MacUnlockException.TargetChanged()
+        }
+      },
+      checkMacStatus = { expectedAddr -> remote.fetchMacWakeStatus(target, expectedAddress = expectedAddr) },
+      onStatus = { msg -> localStatusText = msg },
+    )
+
+    // Hand off completed result atomically to Activity-scoped AppViewModel (viewModelScope)
+    // so dismissing this sheet can NEVER orphan keepalive, drop password saving, or miss stream reconnect.
+    withContext(NonCancellable) {
+      localUnlocking = false
+      localStatusText = ""
+      viewModel.finalizeMacUnlock(
+        target = target,
+        username = user,
+        password = pwd,
+        shouldSaveAfter = shouldSaveAfter,
+        expectedEntryEpoch = expectedEntryEpoch,
+        result = result,
+      )
+    }
+  }
+
+  fun triggerBiometricUnlock() {
+    val userSnapshot = username.trim()
+    if (userSnapshot.isEmpty()) return
+    if (viewModel.unlockFinalization.value.inProgress) return
+    if (remote.manuallyDisconnected.value) {
+      localErrorText = "当前已手动断开连接，请先在首页恢复连接后再解锁"
+      return
+    }
+    val pinnedTarget = remote.captureUnlockTargetSnapshot()
+    if (pinnedTarget == null) {
+      localErrorText = "未配置有效的 Mac 连接目标"
+      return
+    }
+    val activity = context.findFragmentActivity()
+    if (activity == null) {
+      localErrorText = "当前界面不支持拉起系统生物识别，请在下方手动输入密码解锁"
+      return
+    }
+    if (!unlockBusyGuard.compareAndSet(false, true)) return
+    viewModel.clearUnlockFinalizationFeedback()
+    localErrorText = null
+    localUnlocking = true
+    localStatusText = "正在验证手机身份…"
+    scope.launch {
+      try {
+        val pwd = remote.unlockCredentials.loadWithBiometrics(
+          activity = activity,
+          profileId = pinnedTarget.profileId,
+          account = userSnapshot,
+          deviceDisplayName = pinnedTarget.deviceDisplayName,
+        )
+        if (!remote.isUnlockTargetValid(pinnedTarget)) {
+          throw MacUnlockException.TargetChanged()
+        }
+        executeUnlock(target = pinnedTarget, user = userSnapshot, pwd = pwd, shouldSaveAfter = false)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: MacUnlockException.Cancelled) {
+        // User dismissed system authentication prompt cleanly
+      } catch (e: Exception) {
+        localErrorText = e.message ?: "解锁失败"
+        val inspected = withContext(Dispatchers.IO) {
+          remote.unlockCredentials.inspectSavedPassword(pinnedTarget.profileId, userSnapshot)
+        }
+        if (remote.activeProfile?.id == pinnedTarget.profileId && username.trim() == userSnapshot) {
+          savedState = inspected
+        }
+        view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+      } finally {
+        localUnlocking = false
+        localStatusText = ""
+        unlockBusyGuard.set(false)
+      }
+    }
+  }
+
+  fun triggerManualUnlock() {
+    val userSnapshot = username.trim()
+    val pwdCopy = password
+    if (userSnapshot.isEmpty() || pwdCopy.isEmpty()) return
+    if (viewModel.unlockFinalization.value.inProgress) return
+    if (remote.manuallyDisconnected.value) {
+      localErrorText = "当前已手动断开连接，请先在首页恢复连接后再解锁"
+      return
+    }
+    try {
+      ArdCrypto.validateCredentials(userSnapshot, pwdCopy)
+    } catch (e: MacUnlockException) {
+      localErrorText = e.message
+      return
+    }
+    val pinnedTarget = remote.captureUnlockTargetSnapshot()
+    if (pinnedTarget == null) {
+      localErrorText = "未配置有效的 Mac 连接目标"
+      return
+    }
+    if (!unlockBusyGuard.compareAndSet(false, true)) return
+    val shouldSaveSnapshot = saveToVault && deviceAuthReady
+    val entryEpochSnapshot = remote.unlockCredentials.snapshotEntryEpoch(pinnedTarget.profileId, userSnapshot)
+    viewModel.clearUnlockFinalizationFeedback()
+    localErrorText = null
+    localUnlocking = true
+    localStatusText = "正在连接 Mac 屏幕共享 (5900)…"
+    scope.launch {
+      try {
+        executeUnlock(
+          target = pinnedTarget,
+          user = userSnapshot,
+          pwd = pwdCopy,
+          shouldSaveAfter = shouldSaveSnapshot,
+          expectedEntryEpoch = entryEpochSnapshot,
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        localErrorText = e.message ?: "解锁失败"
+        view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+      } finally {
+        localUnlocking = false
+        localStatusText = ""
+        unlockBusyGuard.set(false)
+      }
+    }
+  }
+
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    sheetMaxWidth = Dp.Unspecified,
+    containerColor = LoungeColors.CardSurface,
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .verticalScroll(rememberScrollState())
+        .padding(horizontal = 20.dp, vertical = 6.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text("解锁 $deviceName", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(
+          text = if (targetHost.isEmpty()) "未配置主机" else "$targetHost:5900",
+          color = LoungeColors.TextSecondary,
+          fontSize = 11.sp,
+        )
+      }
+
+      if (manuallyDisconnected) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(LoungeColors.WarningAmber.copy(alpha = 0.14f))
+            .border(1.dp, LoungeColors.WarningAmber.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .padding(10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.Top,
+        ) {
+          Icon(Icons.Rounded.Warning, contentDescription = null, tint = LoungeColors.WarningAmber, modifier = Modifier.size(18.dp))
+          Text(
+            text = "当前已手动断开与 Mac 的连接，请先恢复连接后再执行远程解锁。",
+            color = LoungeColors.WarningAmber,
+            fontSize = 11.5.sp,
+          )
+        }
+      }
+
+      if (tvState.screenSharingReady == false) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(LoungeColors.WarningAmber.copy(alpha = 0.14f))
+            .border(1.dp, LoungeColors.WarningAmber.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .padding(10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.Top,
+        ) {
+          Icon(Icons.Rounded.Warning, contentDescription = null, tint = LoungeColors.WarningAmber, modifier = Modifier.size(18.dp))
+          Text(
+            text = "检测到目标 Mac 尚未开启「屏幕共享」（端口 5900），请先在目标 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」。",
+            color = LoungeColors.WarningAmber,
+            fontSize = 11.5.sp,
+          )
+        }
+      }
+
+      if (hasSaved && !showManualForm) {
+        // Primary single-action biometric unlock mode (clean: only ONE unlock CTA on screen)
+        Button(
+          onClick = { triggerBiometricUnlock() },
+          enabled = !unlocking && !manuallyDisconnected && targetHost.isNotEmpty() && deviceAuthReady,
+          colors = ButtonDefaults.buttonColors(containerColor = LoungeColors.LiveGreen, contentColor = Color.Black),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp),
+        ) {
+          Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
+          Spacer(Modifier.size(8.dp))
+          Text(
+            text = if (unlocking && statusText.isNotBlank()) statusText else "指纹 / 锁屏验证一键解锁 $deviceName",
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "已保存账号：$cleanUser",
+            color = LoungeColors.TextSecondary,
+            fontSize = 11.5.sp,
+          )
+          Text(
+            text = when {
+              !deviceAuthReady -> "手机未开锁屏验证"
+              hardwareBackedKey -> "硬件级安全库保护"
+              else -> "系统安全库保护"
+            },
+            color = if (deviceAuthReady) LoungeColors.LiveGreen.copy(alpha = 0.85f) else LoungeColors.WarningAmber,
+            fontSize = 11.sp,
+          )
+        }
+
+        if (errorText != null) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(LoungeColors.ErrorRed.copy(alpha = 0.14f))
+              .border(1.dp, LoungeColors.ErrorRed.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+              .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Top,
+          ) {
+            Icon(Icons.Rounded.Warning, contentDescription = null, tint = LoungeColors.ErrorRed, modifier = Modifier.size(18.dp))
+            Text(errorText.orEmpty(), color = LoungeColors.ErrorRed, fontSize = 12.sp)
+          }
+        } else if (statusText.isNotBlank()) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(Color.White.copy(alpha = 0.06f))
+              .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (unlocking) {
+              CircularProgressIndicator(color = LoungeColors.LiveGreen, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+            }
+            Text(statusText, color = Color.White, fontSize = 12.sp)
+          }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          OutlinedButton(
+            onClick = { showManualForm = true },
+            enabled = !unlocking,
+            modifier = Modifier.weight(1f),
+          ) {
+            Text("更新密码 / 换账号", fontSize = 12.sp)
+          }
+          OutlinedButton(
+            onClick = {
+              val profileId = activeProfile?.id
+              val userToDelete = cleanUser
+              scope.launch {
+                val deleted = withContext(Dispatchers.IO) {
+                  remote.unlockCredentials.delete(profileId, userToDelete)
+                }
+                if (deleted) {
+                  if (remote.activeProfile?.id == profileId && username.trim() == userToDelete) {
+                    savedState = SavedPasswordState.NONE
+                    hardwareBackedKey = false
+                  }
+                  view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                  remote.showToast("已清除本机保存的 Mac 密码")
+                } else {
+                  localErrorText = "清除本地密码落盘失败，请稍后重试"
+                  view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                }
+              }
+            },
+            enabled = !unlocking,
+            modifier = Modifier.weight(1f),
+          ) {
+            Icon(Icons.Rounded.Delete, contentDescription = null, tint = LoungeColors.ErrorRed, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.size(4.dp))
+            Text("清除已保存密码", color = LoungeColors.ErrorRed, fontSize = 12.sp)
+          }
+        }
+      } else {
+        // Manual account & password unlock mode (first-time setup or explicit password update)
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = if (hasSaved) "更新 $deviceName 登录账号或密码" else "使用 $deviceName 登录账号解锁",
+            color = LoungeColors.TextSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+          )
+          if (hasSaved) {
+            Text(
+              text = "← 返回一键解锁",
+              color = LoungeColors.LiveGreen,
+              fontSize = 12.sp,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier
+                .clip(CircleShape)
+                .clickable(enabled = !unlocking) { showManualForm = false }
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+          }
+        }
+
+        OutlinedTextField(
+          value = username,
+          onValueChange = { username = it },
+          label = { Text("Mac 系统短用户名") },
+          singleLine = true,
+          enabled = !unlocking && !manuallyDisconnected,
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        OutlinedTextField(
+          value = password,
+          onValueChange = { password = it },
+          label = { Text("Mac 开机 / 锁屏密码") },
+          singleLine = true,
+          enabled = !unlocking && !manuallyDisconnected,
+          visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+          keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            imeAction = ImeAction.Go,
+          ),
+          keyboardActions = KeyboardActions(onGo = { triggerManualUnlock() }),
+          trailingIcon = {
+            IconButton(onClick = { passwordVisible = !passwordVisible }) {
+              Icon(
+                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                tint = LoungeColors.TextSecondary,
+              )
+            }
+          },
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text("加密存入手机安全库", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(
+              text = when {
+                !deviceAuthReady -> "需先在手机系统设置开启锁屏密码或生物识别后方可加密保存"
+                hardwareBackedKey -> "Android Keystore 硬件级认证绑定加密，下次指纹/锁屏一键解锁"
+                else -> "Android Keystore 认证绑定加密，下次指纹/锁屏一键解锁"
+              },
+              color = if (deviceAuthReady) LoungeColors.TextSecondary else LoungeColors.WarningAmber,
+              fontSize = 11.sp,
+            )
+          }
+          Switch(
+            checked = saveToVault && deviceAuthReady,
+            onCheckedChange = { saveToVault = it },
+            enabled = !unlocking && deviceAuthReady,
+          )
+        }
+
+        if (errorText != null) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(LoungeColors.ErrorRed.copy(alpha = 0.14f))
+              .border(1.dp, LoungeColors.ErrorRed.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+              .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Top,
+          ) {
+            Icon(Icons.Rounded.Warning, contentDescription = null, tint = LoungeColors.ErrorRed, modifier = Modifier.size(18.dp))
+            Text(errorText.orEmpty(), color = LoungeColors.ErrorRed, fontSize = 12.sp)
+          }
+        } else if (statusText.isNotBlank()) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(Color.White.copy(alpha = 0.06f))
+              .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (unlocking) {
+              CircularProgressIndicator(color = LoungeColors.LiveGreen, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+            }
+            Text(statusText, color = Color.White, fontSize = 12.sp)
+          }
+        }
+
+        Button(
+          onClick = { triggerManualUnlock() },
+          enabled = !unlocking && !manuallyDisconnected && cleanUser.isNotEmpty() && password.isNotEmpty() && targetHost.isNotEmpty(),
+          colors = ButtonDefaults.buttonColors(containerColor = LoungeColors.LiveGreen, contentColor = Color.Black),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp),
+        ) {
+          Text(if (unlocking) "正在解锁…" else "立即解锁 Mac", fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+        }
+      }
+
+      HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("若解锁后立刻重新锁屏", color = LoungeColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        OutlinedButton(
+          onClick = {
+            val cmd = "sudo defaults write /Library/Preferences/com.apple.RemoteManagement.plist RestoreMachineState -bool NO"
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Mac Unlock Command", cmd))
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            remote.showToast("已复制防回锁命令，粘贴到 Mac 终端执行一次即可")
+          },
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+          Spacer(Modifier.size(6.dp))
+          Text("复制 Mac 防自动回锁终端命令", fontSize = 12.sp)
+        }
+        Text(
+          text = "macOS 屏幕共享默认会在断开连接时自动恢复锁屏（RestoreMachineState）。在 Mac 终端执行一次上述命令即可永久关闭回锁。",
+          color = LoungeColors.TextSecondary,
+          fontSize = 11.sp,
+        )
       }
 
       Spacer(Modifier.height(22.dp))

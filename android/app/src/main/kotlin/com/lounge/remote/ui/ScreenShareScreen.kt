@@ -62,6 +62,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardCommandKey
 import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Refresh
@@ -205,6 +206,7 @@ fun ScreenShareScreen(
   var showStatsCard by remember { mutableStateOf(false) }
   var showRunningAppsTray by remember { mutableStateOf(false) }
   var showBatchKeyboardSheet by remember { mutableStateOf(false) }
+  var showUnlockSheet by remember { mutableStateOf(false) }
   var batchSheetEpoch by remember { mutableLongStateOf(-1L) }
   var inlineKeyboardActive by remember { mutableStateOf(false) }
   var keyboardResetNonce by remember { mutableLongStateOf(0L) }
@@ -401,6 +403,7 @@ fun ScreenShareScreen(
 
   BackHandler {
     when {
+      showUnlockSheet -> showUnlockSheet = false
       inlineKeyboardActive -> {
         clearStickyModifiers()
         inlineKeyboardActive = false
@@ -1312,12 +1315,13 @@ fun ScreenShareScreen(
         // Visual touch tap / long-press ripple ring
         TouchRippleOverlay(ripple = activeRipple)
 
-        // Blocking status overlay (with "打开 Mac 设置" for permission_denied!)
+        // Blocking status overlay (with "打开 Mac 设置" for permission_denied & "解锁 Mac" for screen_locked!)
         StreamStatusOverlay(
           status = status,
           inputReady = inputReady,
           quality = quality,
           onOpenMacSettings = { remote.sendCommand(RemoteCommand(kind = "screen-settings")) },
+          onUnlockMac = { showUnlockSheet = true },
           onReconnect = { stream.reconnectNow() },
           onExit = onExit,
         )
@@ -1822,6 +1826,13 @@ fun ScreenShareScreen(
       onDismiss = { showBatchKeyboardSheet = false },
     )
   }
+
+  if (showUnlockSheet) {
+    UnlockMacSheet(
+      viewModel = viewModel,
+      onDismiss = { showUnlockSheet = false },
+    )
+  }
 }
 
 private fun mapSingleCharToMacKey(ch: Char): String? {
@@ -2178,6 +2189,7 @@ private fun StreamStatusOverlay(
   inputReady: Boolean,
   quality: StreamQuality,
   onOpenMacSettings: () -> Unit,
+  onUnlockMac: () -> Unit,
   onReconnect: () -> Unit,
   onExit: () -> Unit,
 ) {
@@ -2237,6 +2249,20 @@ private fun StreamStatusOverlay(
 
       if (status !is ScreenStreamStatus.Streaming) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          if (status is ScreenStreamStatus.ScreenLocked) {
+            Row(
+              modifier = Modifier
+                .clip(CircleShape)
+                .background(LoungeColors.LiveGreen)
+                .clickable { onUnlockMac() }
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
+              Text("解锁 Mac", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+          }
           if (status is ScreenStreamStatus.PermissionDenied) {
             Row(
               modifier = Modifier
@@ -2255,14 +2281,15 @@ private fun StreamStatusOverlay(
             Row(
               modifier = Modifier
                 .clip(CircleShape)
-                .background(LoungeColors.LiveGreen)
+                .background(if (status is ScreenStreamStatus.ScreenLocked) Color.White.copy(alpha = 0.14f) else LoungeColors.LiveGreen)
                 .clickable { onReconnect() }
                 .padding(horizontal = 14.dp, vertical = 8.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-              Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
-              Text(if (status is ScreenStreamStatus.PermissionDenied) "已勾选，重试" else "立即重连", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+              val tintColor = if (status is ScreenStreamStatus.ScreenLocked) Color.White else Color.Black
+              Icon(Icons.Rounded.Refresh, contentDescription = null, tint = tintColor, modifier = Modifier.size(15.dp))
+              Text(if (status is ScreenStreamStatus.PermissionDenied) "已勾选，重试" else "立即重连", color = tintColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
           }
           Row(

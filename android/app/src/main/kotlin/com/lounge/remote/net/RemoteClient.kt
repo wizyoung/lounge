@@ -40,6 +40,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.net.InetAddress
 import java.net.Socket
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -68,6 +69,16 @@ private class LowLatencySocketFactory : SocketFactory() {
     tune(delegate.createSocket(address, port, localAddress, localPort))
 }
 
+data class UnlockTargetSnapshot(
+  val sessionGen: Long,
+  val targetVersion: Long,
+  val profileId: String,
+  val deviceDisplayName: String,
+  val host: String,
+  val httpPort: Int,
+  val token: String,
+)
+
 /**
  * Central state & transport hub for Lounge Mac control:
  * - Multi-Mac saved profiles with primary + backup host failover (LAN / Tailscale / IPv6-safe)
@@ -93,7 +104,22 @@ class RemoteClient(
     .readTimeout(6, TimeUnit.SECONDS)
     .build()
 
+  private val quickHttpClient: OkHttpClient = DebugWakeHttpClient.newClient(httpClient)
+
   val discovery = LanDiscoveryManager(appContext)
+  val unlockCredentials = UnlockCredentialStore(appContext)
+
+  private val _clamshellKeepaliveActive = MutableStateFlow(false)
+  val clamshellKeepaliveActive: StateFlow<Boolean> = _clamshellKeepaliveActive.asStateFlow()
+
+  private var clamshellKeepalive: RfbKeepaliveSession? = null
+  private var clamshellKeepaliveAttachedMs: Long = 0L
+  private var clamshellBackgroundReleaseJob: Job? = null
+  private var clamshellPostGraceCheckJob: Job? = null
+  private var clamshellBackgroundDeadlineMs: Long = 0L
+  private var hasPostGraceWsStateSinceKeepalive: Boolean = false
+  private var appInBackground: Boolean = false
+  private var appBackgroundSinceMs: Long = 0L
 
   private val _profiles = MutableStateFlow(store.loadProfiles())
   val profiles: StateFlow<List<SavedMacProfile>> = _profiles.asStateFlow()
@@ -158,6 +184,97 @@ class RemoteClient(
   val supportsExtendedMouseButtons: Boolean
     get() = _state.value.extendedMouseButtons == true
 
+  /** Best host to reach Apple Screen Sharing (port 5900) for unlocking Mac lock screen. */
+  val unlockTargetHost: String
+    get() {
+      val profile = activeProfile
+      val defaultPort = profile?.tcpPort ?: 47831
+      val cur = _activeHost.value.trim()
+      if (cur.isNotEmpty()) {
+        val curHost = SavedMacProfile.splitHostPort(cur, defaultPort).first
+        if (!isLoopbackHost(curHost)) return curHost
+      }
+      val nonLoopback = profile?.allHosts?.firstOrNull { !isLoopbackHost(SavedMacProfile.splitHostPort(it, defaultPort).first) }
+      if (nonLoopback != null) {
+        return SavedMacProfile.splitHostPort(nonLoopback, defaultPort).first
+      }
+      if (cur.isNotEmpty()) {
+        return SavedMacProfile.splitHostPort(cur, defaultPort).first
+      }
+      return profile?.allHosts?.firstOrNull()?.let { SavedMacProfile.splitHostPort(it, defaultPort).first }.orEmpty()
+    }
+
+  private fun isLoopbackHost(raw: String): Boolean {
+    val clean = raw.trim().removePrefix("[").removeSuffix("]").lowercase()
+    return clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
+  }
+
+  fun currentSessionGen(): Long = sessionGen.get()
+
+  fun captureUnlockTargetSnapshot(): UnlockTargetSnapshot? {
+    if (_manuallyDisconnected.value) return null
+    val profile = activeProfile ?: return null
+    val defaultPort = profile.tcpPort
+    val curRaw = _activeHost.value.trim()
+    val curHost = if (curRaw.isNotEmpty()) SavedMacProfile.splitHostPort(curRaw, defaultPort).first else ""
+    val curPort = _activePort.value.takeIf { it in 1..65535 } ?: defaultPort
+
+    // Always pin a SINGLE host used identically for BOTH paired HTTP `/api/debug` verification
+    // and Apple Screen Sharing (TCP 5900) so HTTP & RFB can never diverge to different hosts.
+    val (pinnedHost, pinnedHttpPort) = if (curHost.isNotEmpty() && !isLoopbackHost(curHost)) {
+      curHost to curPort
+    } else {
+      val nonLoopback = profile.allHosts
+        .map { SavedMacProfile.splitHostPort(it, defaultPort) }
+        .firstOrNull { (h, _) -> h.isNotEmpty() && !isLoopbackHost(h) }
+      when {
+        nonLoopback != null -> nonLoopback
+        curHost.isNotEmpty() -> curHost to curPort
+        else -> profile.allHosts.firstOrNull()?.let { SavedMacProfile.splitHostPort(it, defaultPort) } ?: ("" to defaultPort)
+      }
+    }
+
+    if (pinnedHost.isBlank() || pinnedHttpPort !in 1..65535 || profile.token.isBlank() || !EndpointUrlBuilder.isValidToken(profile.token)) {
+      return null
+    }
+    return UnlockTargetSnapshot(
+      sessionGen = sessionGen.get(),
+      targetVersion = unlockTargetVersion.get(),
+      profileId = profile.id,
+      deviceDisplayName = activeDeviceDisplayName,
+      host = pinnedHost,
+      httpPort = pinnedHttpPort,
+      token = profile.token,
+    )
+  }
+
+  fun isUnlockTargetValid(target: UnlockTargetSnapshot): Boolean {
+    if (_manuallyDisconnected.value) return false
+    if (sessionGen.get() != target.sessionGen) return false
+    if (unlockTargetVersion.get() != target.targetVersion) return false
+    val cur = activeProfile ?: return false
+    return cur.id == target.profileId && cur.token == target.token
+  }
+
+  /**
+   * Atomically saves verified Mac unlock credentials under [UnlockCredentialStore]'s lock only if
+   * [target] is still the active unmodified device snapshot at commit time.
+   */
+  suspend fun saveUnlockCredentialIfValid(
+    target: UnlockTargetSnapshot,
+    username: String,
+    password: String,
+    expectedEntryEpoch: Long? = null,
+  ): VaultSaveResult = withContext(Dispatchers.IO) {
+    unlockCredentials.saveGuarded(
+      profileId = target.profileId,
+      account = username,
+      password = password,
+      expectedEntryEpoch = expectedEntryEpoch,
+      isStillValid = { isUnlockTargetValid(target) },
+    )
+  }
+
   private data class TargetSnapshot(
     val sessionGen: Long,
     val profileId: String,
@@ -173,6 +290,7 @@ class RemoteClient(
   )
 
   private val sessionGen = AtomicLong(1L)
+  private val unlockTargetVersion = AtomicLong(1L)
   private val focusMutationVersion = AtomicLong(0L)
   private val pendingHttpCount = AtomicInteger(0)
   private val httpCommandQueue = Channel<QueuedHttpCommand>(capacity = Channel.UNLIMITED)
@@ -309,6 +427,7 @@ class RemoteClient(
       else -> -1
     }
 
+    var rotatedActiveIdTo: String? = null
     val saved = if (existingIdx >= 0) {
       val old = currentList[existingIdx]
       val mergedHosts = if (mergeHostIntoExisting) {
@@ -316,13 +435,42 @@ class RemoteClient(
       } else {
         SavedMacProfile.normalizeHostList(listOf(cleanHost) + cleanExtra)
       }.filter { EndpointUrlBuilder.isValidHost(it, safeTcp) }
+      val tokenChanged = old.token != cleanToken
+      val oldHostSet = old.allHosts.toSet()
+      val addedOrReplacedHost = mergedHosts.any { it !in oldHostSet }
+      val allHostsReplaced = old.allHosts.none { it in mergedHosts }
+      val affectsActive = old.id == _activeProfileId.value
+      // Only invalidate the active unlock target snapshot when the ACTIVE profile is modified;
+      // editing another saved Mac must not disrupt the current Mac's unlock/keepalive!
+      if (affectsActive) {
+        unlockTargetVersion.incrementAndGet()
+      }
+      val mustRotateProfileId = tokenChanged || addedOrReplacedHost
+      if (mustRotateProfileId) {
+        // Best-effort purge of old vault entries AND unconditional credential-scope ID rotation:
+        // even if a previous SharedPreferences commit failed on disk while clearing in-memory state,
+        // rotating `profile.id` makes it cryptographically impossible (via GCM AAD) for old credentials
+        // to ever re-associate with the edited device after a restart.
+        unlockCredentials.deleteForProfile(old.id)
+      }
+      val newProfileId = if (mustRotateProfileId) UUID.randomUUID().toString() else old.id
+      if (!activate && affectsActive) {
+        if (mustRotateProfileId) {
+          rotatedActiveIdTo = newProfileId
+        }
+        if (tokenChanged || addedOrReplacedHost || old.allHosts != mergedHosts) {
+          releaseClamshellKeepalive()
+        }
+      }
       old.copy(
+        id = newProfileId,
         name = cleanName,
         host = mergedHosts.firstOrNull() ?: cleanHost,
         extraHosts = mergedHosts.drop(1),
         tcpPort = safeTcp,
         udpPort = safeUdp,
         token = cleanToken,
+        username = if (tokenChanged || allHostsReplaced) "" else old.username,
         preferUDP = preferUDP,
       ).also { currentList[existingIdx] = it }
     } else {
@@ -339,6 +487,10 @@ class RemoteClient(
 
     _profiles.value = currentList
     store.saveProfiles(currentList)
+    if (rotatedActiveIdTo != null) {
+      _activeProfileId.value = rotatedActiveIdTo
+      store.activeProfileId = rotatedActiveIdTo
+    }
     if (activate) {
       switchProfile(saved)
     }
@@ -360,6 +512,8 @@ class RemoteClient(
 
   fun switchProfile(profile: SavedMacProfile) {
     sessionGen.incrementAndGet()
+    unlockTargetVersion.incrementAndGet()
+    releaseClamshellKeepalive()
     onBeforeDeviceSessionReset?.invoke()
     _manuallyDisconnected.value = false
     disconnectInternal(clearReconnect = true)
@@ -376,11 +530,18 @@ class RemoteClient(
 
   fun deleteProfile(id: String) {
     val wasActive = _activeProfileId.value == id
+    // Only invalidate the active unlock target snapshot if the DELETED profile is the active one;
+    // deleting a different saved Mac must never disrupt the current Mac's unlock or clamshell keepalive.
+    if (wasActive) {
+      unlockTargetVersion.incrementAndGet()
+    }
+    unlockCredentials.deleteForProfile(id)
     val updated = _profiles.value.filterNot { it.id == id }
     _profiles.value = updated
     store.saveProfiles(updated)
     if (wasActive) {
       sessionGen.incrementAndGet()
+      releaseClamshellKeepalive()
       onBeforeDeviceSessionReset?.invoke()
       val next = updated.firstOrNull()
       if (next != null) {
@@ -398,6 +559,8 @@ class RemoteClient(
 
   fun pauseConnection() {
     sessionGen.incrementAndGet()
+    unlockTargetVersion.incrementAndGet()
+    releaseClamshellKeepalive()
     onBeforeDeviceSessionReset?.invoke()
     _manuallyDisconnected.value = true
     disconnectInternal(clearReconnect = true)
@@ -407,6 +570,7 @@ class RemoteClient(
 
   fun resumeConnection() {
     sessionGen.incrementAndGet()
+    unlockTargetVersion.incrementAndGet()
     _manuallyDisconnected.value = false
     currentHostIndex = 0
     connect()
@@ -440,6 +604,9 @@ class RemoteClient(
       return
     }
 
+    if (_activeHost.value != targetHost || _activePort.value != targetPort) {
+      unlockTargetVersion.incrementAndGet()
+    }
     _activeHost.value = targetHost
     _activePort.value = targetPort
     _lastError.value = null
@@ -556,6 +723,15 @@ class RemoteClient(
   }
 
   fun onAppForeground() {
+    val now = SystemClock.elapsedRealtime()
+    if (clamshellKeepalive != null && clamshellBackgroundDeadlineMs > 0L && now >= clamshellBackgroundDeadlineMs) {
+      releaseClamshellKeepalive()
+    }
+    appInBackground = false
+    appBackgroundSinceMs = 0L
+    clamshellBackgroundDeadlineMs = 0L
+    clamshellBackgroundReleaseJob?.cancel()
+    clamshellBackgroundReleaseJob = null
     if (_manuallyDisconnected.value || !isConfigured) return
     if (!_connected.value) {
       connect()
@@ -567,6 +743,178 @@ class RemoteClient(
     }
   }
 
+  fun onAppBackground() {
+    val now = SystemClock.elapsedRealtime()
+    appInBackground = true
+    appBackgroundSinceMs = now
+    if (clamshellKeepalive != null) {
+      val deadline = now + CLAMSHELL_BACKGROUND_GRACE_MS
+      clamshellBackgroundDeadlineMs = deadline
+      scheduleClamshellBackgroundRelease(CLAMSHELL_BACKGROUND_GRACE_MS, deadline)
+    }
+  }
+
+  private fun scheduleClamshellBackgroundRelease(delayMs: Long, deadlineMs: Long) {
+    clamshellBackgroundReleaseJob?.cancel()
+    val gen = sessionGen.get()
+    val safeDelay = delayMs.coerceAtLeast(0L)
+    clamshellBackgroundReleaseJob = scope.launch {
+      if (safeDelay > 0L) delay(safeDelay)
+      if ((appInBackground || SystemClock.elapsedRealtime() >= deadlineMs) && sessionGen.get() == gen) {
+        releaseClamshellKeepalive()
+      }
+    }
+  }
+
+  fun attachClamshellKeepalive(
+    session: RfbKeepaliveSession,
+    target: UnlockTargetSnapshot,
+    verifiedAddress: InetAddress? = null,
+  ): Boolean {
+    if (!isUnlockTargetValid(target)) {
+      session.stop()
+      return false
+    }
+    val now = SystemClock.elapsedRealtime()
+    val remainingBgMs = if (appInBackground) {
+      CLAMSHELL_BACKGROUND_GRACE_MS - (now - appBackgroundSinceMs)
+    } else {
+      null
+    }
+    if (remainingBgMs != null && remainingBgMs <= 0L) {
+      session.stop()
+      return false
+    }
+
+    clamshellBackgroundReleaseJob?.cancel()
+    clamshellBackgroundReleaseJob = null
+    clamshellPostGraceCheckJob?.cancel()
+    clamshellPostGraceCheckJob = null
+    clamshellBackgroundDeadlineMs = 0L
+
+    val old = clamshellKeepalive
+    if (old != null && old !== session) {
+      clamshellKeepalive = null
+      old.stop()
+    }
+    clamshellKeepalive = session
+    clamshellKeepaliveAttachedMs = now
+    hasPostGraceWsStateSinceKeepalive = false
+    _clamshellKeepaliveActive.value = true
+    session.start {
+      scope.launch {
+        if (clamshellKeepalive === session) {
+          releaseClamshellKeepalive()
+        }
+      }
+    }
+    if (remainingBgMs != null) {
+      val deadline = appBackgroundSinceMs + CLAMSHELL_BACKGROUND_GRACE_MS
+      clamshellBackgroundDeadlineMs = deadline
+      scheduleClamshellBackgroundRelease(remainingBgMs, deadline)
+    }
+    // Actively re-check Mac wake status right after the 3.5s grace window via live HTTP `/api/debug`
+    // FIRST (ignoring stale pre-grace WS snapshots), with bounded retries + post-grace WS fallback.
+    clamshellPostGraceCheckJob = scope.launch {
+      delay(3_600L)
+      repeat(3) { attempt ->
+        if (clamshellKeepalive !== session) return@launch
+        if (!isUnlockTargetValid(target)) {
+          releaseClamshellKeepalive()
+          return@launch
+        }
+        val live = try {
+          queryMacWakeStatusRaw(target, expectedAddress = verifiedAddress)
+        } catch (_: MacUnlockException.PairingInvalid) {
+          releaseClamshellKeepalive()
+          return@launch
+        } catch (_: MacUnlockException.TargetChanged) {
+          releaseClamshellKeepalive()
+          return@launch
+        }
+        if (clamshellKeepalive !== session) return@launch
+        if (live.verified) {
+          if (live.clamshellClosed == false || live.screenLocked == true) {
+            releaseClamshellKeepalive()
+          }
+          return@launch
+        }
+        val wsSnap = _state.value
+        if (hasPostGraceWsStateSinceKeepalive && (wsSnap.clamshellClosed == false || wsSnap.screenLocked == true)) {
+          releaseClamshellKeepalive()
+          return@launch
+        }
+        if (attempt < 2) delay(2_000L)
+      }
+    }
+    return true
+  }
+
+  fun releaseClamshellKeepalive() {
+    clamshellBackgroundReleaseJob?.cancel()
+    clamshellBackgroundReleaseJob = null
+    clamshellPostGraceCheckJob?.cancel()
+    clamshellPostGraceCheckJob = null
+    clamshellBackgroundDeadlineMs = 0L
+    hasPostGraceWsStateSinceKeepalive = false
+    val cur = clamshellKeepalive
+    clamshellKeepalive = null
+    _clamshellKeepaliveActive.value = false
+    cur?.stop()
+  }
+
+  fun updateActiveProfileUsername(username: String, expectedProfileId: String? = null) {
+    val clean = username.trim()
+    if (clean.isEmpty()) return
+    val current = activeProfile ?: return
+    if (expectedProfileId != null && current.id != expectedProfileId) return
+    if (current.username == clean) return
+    val list = _profiles.value.map {
+      if (it.id == current.id) it.copy(username = clean) else it
+    }
+    _profiles.value = list
+    store.saveProfiles(list)
+  }
+
+  private suspend fun queryMacWakeStatusRaw(
+    target: UnlockTargetSnapshot,
+    expectedAddress: InetAddress? = null,
+  ): MacWakeStatus = DebugWakeHttpClient.query(
+    client = quickHttpClient,
+    host = target.host,
+    port = target.httpPort,
+    token = target.token,
+    expectedAddress = expectedAddress,
+  )
+
+  /**
+   * Queries pinned target Mac's real-time lock screen & clamshell state via `/api/debug`.
+   * Throws [MacUnlockException.TargetChanged] immediately if the user switched profile,
+   * edited the device, disconnected, rotated hosts, or DNS rebound to a different IP,
+   * and [MacUnlockException.PairingInvalid] on HTTP 401/403.
+   */
+  suspend fun fetchMacWakeStatus(
+    target: UnlockTargetSnapshot,
+    expectedAddress: InetAddress? = null,
+  ): MacWakeStatus {
+    if (!isUnlockTargetValid(target)) {
+      throw MacUnlockException.TargetChanged()
+    }
+    val status = queryMacWakeStatusRaw(target, expectedAddress = expectedAddress)
+    if (!isUnlockTargetValid(target)) {
+      throw MacUnlockException.TargetChanged()
+    }
+    return status
+  }
+
+  suspend fun fetchScreenLocked(
+    target: UnlockTargetSnapshot,
+    expectedAddress: InetAddress? = null,
+  ): Boolean? {
+    val st = fetchMacWakeStatus(target, expectedAddress = expectedAddress)
+    return if (st.verified) st.screenLocked else null
+  }
+
   private fun handleIncomingJson(text: String) {
     val env = runCatching { LoungeJson.decodeFromString<WsEnvelope>(text) }.getOrNull() ?: return
     when (env.type) {
@@ -576,7 +924,17 @@ class RemoteClient(
         if (!hasReceivedStateOnSocket || next.revision >= cur.revision || next.revision <= 2 || cur.sources.isEmpty()) {
           hasReceivedStateOnSocket = true
           _state.value = next
-          enrichActiveProfileName(next.hostName)
+          enrichActiveProfileFromState(next)
+          if (clamshellKeepalive != null &&
+            (SystemClock.elapsedRealtime() - clamshellKeepaliveAttachedMs) > 3_500L
+          ) {
+            hasPostGraceWsStateSinceKeepalive = true
+            // Auto-release 5900 clamshell keepalive as soon as lid opens, external display attaches, or Mac locks
+            // (skip stale pre-unlock WS snapshots during the first 3.5s after attaching).
+            if (next.clamshellClosed == false || next.screenLocked == true) {
+              releaseClamshellKeepalive()
+            }
+          }
         }
       }
 
@@ -590,19 +948,27 @@ class RemoteClient(
     }
   }
 
-  private fun enrichActiveProfileName(remoteHostName: String?) {
-    val clean = remoteHostName?.trim().orEmpty()
-    if (clean.isEmpty()) return
+  private fun enrichActiveProfileFromState(state: TVState) {
     val current = activeProfile ?: return
-    val defaultName = current.host.removeSuffix(".sgponte")
-    if (current.name.isBlank() || current.name == "我的 Mac" || current.name == current.host || current.name == defaultName) {
-      if (current.name != clean) {
-        val list = _profiles.value.map {
-          if (it.id == current.id) it.copy(name = clean) else it
-        }
-        _profiles.value = list
-        store.saveProfiles(list)
+    var nextName = current.name
+    var nextUser = current.username
+    val cleanHostName = state.hostName?.trim().orEmpty()
+    if (cleanHostName.isNotEmpty()) {
+      val defaultName = current.host.removeSuffix(".sgponte")
+      if (current.name.isBlank() || current.name == "我的 Mac" || current.name == current.host || current.name == defaultName) {
+        nextName = cleanHostName
       }
+    }
+    val cleanUser = state.macUsername?.trim().orEmpty()
+    if (cleanUser.isNotEmpty() && current.username.isBlank()) {
+      nextUser = cleanUser
+    }
+    if (nextName != current.name || nextUser != current.username) {
+      val list = _profiles.value.map {
+        if (it.id == current.id) it.copy(name = nextName, username = nextUser) else it
+      }
+      _profiles.value = list
+      store.saveProfiles(list)
     }
   }
 
@@ -836,6 +1202,12 @@ class RemoteClient(
   ) {
     if (_manuallyDisconnected.value) return
     if (shouldSend != null && !shouldSend()) return
+    if (command.kind == "quit" || command.kind == "sleep" || command.kind == "lock" ||
+      command.kind == "lock-screen" || command.kind == "display-sleep" ||
+      (command.kind == "keep-awake" && command.value == "false")
+    ) {
+      releaseClamshellKeepalive()
+    }
     if ((command.kind == "pointer-click" || command.kind == "pointer-abs") &&
       isExtendedMouseButton(command.value) && !supportsExtendedMouseButtons
     ) {
@@ -1065,6 +1437,8 @@ class RemoteClient(
 
   fun shutdown() {
     sessionGen.incrementAndGet()
+    unlockTargetVersion.incrementAndGet()
+    releaseClamshellKeepalive()
     disconnectInternal(clearReconnect = true)
     httpCommandQueue.close()
     udpClient.shutdown()
@@ -1074,5 +1448,6 @@ class RemoteClient(
 
   companion object {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private const val CLAMSHELL_BACKGROUND_GRACE_MS = 30_000L
   }
 }

@@ -76,6 +76,7 @@ private enum class RemoteSheet {
   CHANNELS,
   KEYBOARD,
   MORE,
+  UNLOCK_MAC,
 }
 
 /**
@@ -98,6 +99,7 @@ fun RemoteScreen(
   val manuallyDisconnected by remote.manuallyDisconnected.collectAsState()
   val toast by remote.toast.collectAsState()
   val sensitivity by remote.trackpadSensitivity.collectAsState()
+  val clamshellKeepaliveActive by remote.clamshellKeepaliveActive.collectAsState()
   val audioOnlyActive by viewModel.audioOnlyStream.audioEnabled.collectAsState()
 
   val view = LocalView.current
@@ -348,11 +350,20 @@ fun RemoteScreen(
           }
         }
       } else {
-        // Optional status banner (Lock screen / Audio-only / Accessibility)
+        // Optional status banner (Lock screen / Clamshell keepalive / Audio-only / Accessibility)
         if (tvState.screenLocked == true) {
           StatusBanner(
             text = "Mac 当前处于锁屏状态，解锁后可恢复桌面控制",
             color = LoungeColors.WarningAmber,
+            actionLabel = "解锁 Mac",
+            onAction = { activeSheet = RemoteSheet.UNLOCK_MAC },
+          )
+        } else if (clamshellKeepaliveActive) {
+          StatusBanner(
+            text = "合盖零流量防重锁保活中（5900 仅心跳无视频）",
+            color = LoungeColors.LiveGreen,
+            actionLabel = "停止保活",
+            onAction = { remote.releaseClamshellKeepalive() },
           )
         } else if (audioOnlyActive) {
           StatusBanner(
@@ -594,6 +605,11 @@ fun RemoteScreen(
     RemoteSheet.MORE -> MoreSettingsSheet(
       viewModel = viewModel,
       onOpenConnection = { activeSheet = RemoteSheet.CONNECTION },
+      onOpenUnlockMac = { activeSheet = RemoteSheet.UNLOCK_MAC },
+      onDismiss = { activeSheet = null },
+    )
+    RemoteSheet.UNLOCK_MAC -> UnlockMacSheet(
+      viewModel = viewModel,
       onDismiss = { activeSheet = null },
     )
 
