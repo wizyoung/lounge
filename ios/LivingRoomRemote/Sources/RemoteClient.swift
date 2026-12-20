@@ -14,7 +14,8 @@ struct DiscoveredMac: Identifiable, Equatable {
 enum ActiveTransport: Equatable {
     case usb       // Native Apple usbmuxd USB-C reverse tunnel (<1ms)
     case lanUDP    // Direct LAN Wi-Fi + 120Hz UDP pointer
-    case p2p       // Apple AWDL Peer-to-Peer Wi-Fi Direct (AirDrop protocol)
+    case p2pUDP    // Apple AWDL Peer-to-Peer + 120Hz UDP pointer
+    case p2pWS     // Apple AWDL Peer-to-Peer TCP/WS fallback
     case lanWS     // Direct LAN Wi-Fi TCP/WS
     case tailscale // Tailscale / VPN subnet tunnel
     case ponte     // Surge Ponte remote mesh
@@ -24,7 +25,8 @@ enum ActiveTransport: Equatable {
         switch self {
         case .usb: return "USB"
         case .lanUDP: return "局域网"
-        case .p2p: return "AWDL 隔空"
+        case .p2pUDP: return "AWDL 隔空"
+        case .p2pWS: return "AWDL WS"
         case .lanWS: return "局域网 WS"
         case .tailscale: return "Tailscale"
         case .ponte: return "Surge Ponte"
@@ -36,7 +38,8 @@ enum ActiveTransport: Equatable {
         switch self {
         case .usb: return "USB-C 有线直连（<1ms）"
         case .lanUDP: return "局域网直连（UDP 120Hz）"
-        case .p2p: return "隔空点对点直连（AWDL / AirDrop 协议）"
+        case .p2pUDP: return "隔空点对点直连（AWDL UDP 120Hz）"
+        case .p2pWS: return "隔空点对点直连（AWDL WebSocket）"
         case .lanWS: return "局域网直连（WebSocket）"
         case .tailscale: return "Tailscale 隧道直连"
         case .ponte: return "Surge Ponte 远程通道"
@@ -62,6 +65,9 @@ final class RemoteClient: ObservableObject {
     @Published var p2pLocalPort = 0
     @Published var p2pPeerName = ""
     @Published var p2pUDPActive = false
+    @Published var bonjourLANHost = ""
+    @Published var bonjourLANPort = 0
+    @Published var bonjourLANPeerName = ""
     @Published var activeTransport: ActiveTransport = .offline
     @Published var activeHost: String = ""
     @Published var activePort: Int = 47831
@@ -256,14 +262,38 @@ final class RemoteClient: ObservableObject {
     @Published var udpPort: Int {
         didSet { UserDefaults.standard.set(udpPort, forKey: "lr.udpPort") }
     }
+    private var normalizedToken: String {
+        token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     @Published var token: String {
         didSet {
-            UserDefaults.standard.set(token, forKey: "lr.token")
-            tokenDigest8 = Self.computeTag(token)
+            let trimmedOld = oldValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedNew = normalizedToken
+            UserDefaults.standard.set(trimmedNew, forKey: "lr.token")
+            tokenDigest8 = Self.computeTag(trimmedNew)
+            if trimmedOld != trimmedNew {
+                // Synchronously clear previous Mac's dynamic direct routes before connect() runs
+                // so stale AWDL/USB/Bonjour routes from another Mac never get attempted and
+                // poisoned into a 30s route cooldown.
+                usbConnected = false
+                usbLocalPort = 0
+                p2pAvailable = false
+                p2pLocalPort = 0
+                p2pPeerName = ""
+                p2pUDPActive = false
+                bonjourLANHost = ""
+                bonjourLANPort = 0
+                bonjourLANPeerName = ""
+                lastVerifiedUSBPort = 0
+                lastVerifiedP2PIdentity = ""
+                lastVerifiedBonjourKey = ""
+            }
             #if !targetEnvironment(macCatalyst)
-            usbBridge.updateToken(token)
+            usbBridge.updateToken(trimmedNew)
             #endif
-            p2pBridge.updateToken(token)
+            p2pBridge.updateToken(trimmedNew)
+            bonjourLANBridge.updateToken(trimmedNew)
         }
     }
     @Published var preferUDP: Bool {
@@ -296,9 +326,11 @@ final class RemoteClient: ObservableObject {
 
     private let usbBridge = USBDirectBridge()
     private let p2pBridge = P2PDirectBridge()
+    private let bonjourLANBridge = BonjourLANBridge()
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "lr.net.pathmonitor", qos: .utility)
     private var isCellularOnlyPath: Bool = false
+    private var lastPhysicalENSignature: String = ""
     private var clamshellKeepalive: RFBKeepaliveSession?
     private var clamshellKeepaliveAttachedAt: TimeInterval = 0
     private var clamshellBackgroundReleaseTask: Task<Void, Never>?
@@ -308,6 +340,10 @@ final class RemoteClient: ObservableObject {
     private var routeCooldownUntil: [String: TimeInterval] = [:]
     private let routeCooldownSec: TimeInterval = 30.0
     private var lastCooldownReset: TimeInterval = 0
+    private var lastVerifiedUSBPort: Int = 0
+    private var lastVerifiedP2PIdentity: String = ""
+    private var lastVerifiedBonjourKey: String = ""
+    private var bonjourNetworkEpoch: UInt64 = 0
     private var pointerAbsSeq: UInt32 = 0
 
     private func nextPointerAbsSeq() -> UInt32 {
@@ -332,14 +368,18 @@ final class RemoteClient: ObservableObject {
     private let udpQueue = DispatchQueue(label: "lr.udp.pointer", qos: .userInteractive)
     private var udpProbeGeneration: UInt64 = 0
     private var udpExpectedPong: Data = Data()
-    private var bonjourBrowser: NWBrowser?
     private var reconnectTask: Task<Void, Never>?
     private var routeFailoverTask: Task<Void, Never>?
+    private var higherTierRecheckTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var lastWSVolumeSendTime: TimeInterval = 0
     private var pendingWSVolume: Int? = nil
     private var volumeFlushTask: Task<Void, Never>?
+    private var wsMoveInFlight: Bool = false
+    private var wsPendingMoveDX: Double = 0
+    private var wsPendingMoveDY: Double = 0
+    private var activeWSDrag: Bool = false
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -350,7 +390,7 @@ final class RemoteClient: ObservableObject {
         let savedHost = UserDefaults.standard.string(forKey: "lr.host") ?? ""
         let savedTCP = UserDefaults.standard.integer(forKey: "lr.tcpPort")
         let savedUDP = UserDefaults.standard.integer(forKey: "lr.udpPort")
-        let savedToken = UserDefaults.standard.string(forKey: "lr.token") ?? ""
+        let savedToken = (UserDefaults.standard.string(forKey: "lr.token") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let savedPrefUDP = UserDefaults.standard.object(forKey: "lr.preferUDP") as? Bool ?? true
         let savedAutoDirect = UserDefaults.standard.object(forKey: "lr.autoDirectTransport") as? Bool ?? true
         let savedSens = UserDefaults.standard.object(forKey: "lr.trackpadSensitivity") as? Double ?? 1.45
@@ -358,7 +398,11 @@ final class RemoteClient: ObservableObject {
         var loadedProfiles: [SavedMacProfile] = []
         if let rawData = UserDefaults.standard.data(forKey: Self.profilesDefaultsKey),
            let decoded = try? JSONDecoder().decode([SavedMacProfile].self, from: rawData) {
-            loadedProfiles = decoded
+            loadedProfiles = decoded.map { p in
+                var copy = p
+                copy.token = p.token.trimmingCharacters(in: .whitespacesAndNewlines)
+                return copy
+            }
         }
         var loadedActiveID = UserDefaults.standard.string(forKey: Self.activeProfileDefaultsKey) ?? ""
 
@@ -393,7 +437,7 @@ final class RemoteClient: ObservableObject {
             self.extraHosts = Array(list.dropFirst())
             self.tcpPort = p.tcpPort > 0 ? p.tcpPort : 47831
             self.udpPort = p.udpPort > 0 ? p.udpPort : 47832
-            self.token = p.token
+            self.token = p.token.trimmingCharacters(in: .whitespacesAndNewlines)
             self.preferUDP = p.preferUDP
             self.autoDirectTransport = p.autoDirectTransport
         } else {
@@ -422,45 +466,97 @@ final class RemoteClient: ObservableObject {
 
     private func setupDirectTransports() {
         #if !targetEnvironment(macCatalyst)
-        usbBridge.onStateChanged = { [weak self] isConn, port in
+        usbBridge.onStateChanged = { [weak self] isConn, port, forToken in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, forToken == self.normalizedToken else { return }
                 let wasUSB = self.usbConnected
                 self.usbConnected = isConn && port > 0
                 self.usbLocalPort = isConn ? port : 0
-                if self.usbConnected && !wasUSB && self.autoDirectTransport {
-                    Haptics.shared.success()
+                if self.usbConnected {
+                    if self.lastVerifiedUSBPort != port {
+                        self.lastVerifiedUSBPort = port
+                        self.clearCooldowns(withPrefix: "usb:")
+                    }
+                    if !wasUSB && self.autoDirectTransport {
+                        Haptics.shared.success()
+                    }
                 }
                 self.evaluatePreferredRoute(forceReconnect: false)
             }
         }
-        usbBridge.updateToken(token)
+        usbBridge.updateToken(normalizedToken)
         usbBridge.start()
         #endif
 
-        p2pBridge.onStateChanged = { [weak self] ready, port, name, udpOK in
+        p2pBridge.onStateChanged = { [weak self] ready, port, name, udpOK, forToken in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, forToken == self.normalizedToken else { return }
                 self.p2pAvailable = ready && port > 0
                 self.p2pLocalPort = ready ? port : 0
                 self.p2pPeerName = ready ? name : ""
                 self.p2pUDPActive = ready && udpOK
+                if self.p2pAvailable {
+                    let identity = "\(port)|\(name)"
+                    if self.lastVerifiedP2PIdentity != identity {
+                        // Freshly verified AWDL peer for the active Mac: clear stale cooldowns,
+                        // while preserving active cooldown if the exact same peer just failed WS.
+                        self.lastVerifiedP2PIdentity = identity
+                        self.clearCooldowns(withPrefix: "p2p:")
+                    }
+                }
                 self.evaluatePreferredRoute(forceReconnect: false)
             }
         }
-        p2pBridge.updateToken(token)
+        p2pBridge.updateToken(normalizedToken)
         p2pBridge.start()
 
+        bonjourLANBridge.onDiscoveredChanged = { [weak self] found in
+            Task { @MainActor [weak self] in
+                self?.discovered = found
+            }
+        }
+        bonjourLANBridge.onVerifiedChanged = { [weak self] ready, lanHost, lanPort, name, forToken, epoch in
+            Task { @MainActor [weak self] in
+                guard let self, forToken == self.normalizedToken, epoch == self.bonjourNetworkEpoch else { return }
+                self.bonjourLANHost = ready ? lanHost : ""
+                self.bonjourLANPort = ready ? lanPort : 0
+                self.bonjourLANPeerName = ready ? name : ""
+                if ready && !lanHost.isEmpty && lanPort > 0 {
+                    let key = "lan:\(lanHost):\(lanPort)"
+                    if self.lastVerifiedBonjourKey != key {
+                        // Only clear cooldown when Bonjour resolved a NEW IP/port (e.g. DHCP changed
+                        // or network/Mac switched), preventing HTTP-ok/WS-fail reconnect loops.
+                        self.lastVerifiedBonjourKey = key
+                        self.routeCooldownUntil.removeValue(forKey: key)
+                    }
+                }
+                self.evaluatePreferredRoute(forceReconnect: false)
+            }
+        }
+        bonjourLANBridge.updateToken(normalizedToken)
+        bonjourLANBridge.start()
+
+        lastPhysicalENSignature = Self.physicalENIPv4Signature()
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let cellularOnly = path.usesInterfaceType(.cellular)
                 && !path.usesInterfaceType(.wifi)
                 && !path.usesInterfaceType(.wiredEthernet)
+            let sig = Self.physicalENIPv4Signature()
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let changed = self.isCellularOnlyPath != cellularOnly
+                let cellularChanged = self.isCellularOnlyPath != cellularOnly
+                let subnetChanged = self.lastPhysicalENSignature != sig
                 self.isCellularOnlyPath = cellularOnly
-                if changed {
+                self.lastPhysicalENSignature = sig
+                if cellularChanged || subnetChanged {
                     self.routeCooldownUntil.removeAll()
+                    self.bonjourNetworkEpoch &+= 1
+                    self.bonjourLANHost = ""
+                    self.bonjourLANPort = 0
+                    self.bonjourLANPeerName = ""
+                    self.lastVerifiedBonjourKey = ""
+                    self.bonjourLANBridge.handleNetworkChange(epoch: self.bonjourNetworkEpoch)
+                    self.p2pBridge.handleNetworkChange()
                 }
                 self.evaluatePreferredRoute(forceReconnect: false)
             }
@@ -478,6 +574,7 @@ final class RemoteClient: ObservableObject {
         usbBridge.handleForegroundResume()
         #endif
         p2pBridge.handleForegroundResume()
+        bonjourLANBridge.handleForegroundResume()
         // Allow retrying cooled-down routes on resume (e.g. returning home from cellular/hotel!)
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastCooldownReset > 15.0 {
@@ -495,6 +592,8 @@ final class RemoteClient: ObservableObject {
     /// (e.g., swiping out to reply to a message and returning) keep WebSocket, AWDL, and Virtual Display
     /// 100% alive with instant 0ms resume — while still cleanly releasing resources once expired.
     func handleBackgroundTransition() {
+        higherTierRecheckTask?.cancel()
+        higherTierRecheckTask = nil
         #if !targetEnvironment(macCatalyst)
         beginBackgroundKeepaliveTask()
         #endif
@@ -588,6 +687,13 @@ final class RemoteClient: ObservableObject {
             }
         }
 
+        if autoDirectTransport && !bonjourLANHost.isEmpty && bonjourLANPort > 0
+            && !Self.isTailscaleOrOffLanTunnel(host: bonjourLANHost, isCellularOnly: isCellularOnlyPath) {
+            let bonjourCand = RouteCandidate(kind: .lan, host: bonjourLANHost, port: bonjourLANPort, tier: 2)
+            localLAN.removeAll { $0.key == bonjourCand.key }
+            localLAN.insert(bonjourCand, at: 0)
+        }
+
         var out: [RouteCandidate] = []
         if autoDirectTransport && usbConnected && usbLocalPort > 0 {
             out.append(RouteCandidate(kind: .usb, host: "127.0.0.1", port: usbLocalPort, tier: 1))
@@ -599,6 +705,63 @@ final class RemoteClient: ObservableObject {
         out.append(contentsOf: tailscale)
         out.append(contentsOf: ponte)
         return out
+    }
+
+    private func clearCooldowns(withPrefix prefix: String) {
+        routeCooldownUntil = routeCooldownUntil.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    /// Schedules a single wake-up check when a strictly higher-priority tier (e.g. LAN or AWDL)
+    /// is temporarily cooling down while we fell back to Tailscale / Ponte, so the session
+    /// automatically promotes back instead of staying stuck on Tailscale forever.
+    private func scheduleHigherTierPromotionCheckIfNeeded() {
+        higherTierRecheckTask?.cancel()
+        higherTierRecheckTask = nil
+        guard connected, !isManuallyDisconnected else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        routeCooldownUntil = routeCooldownUntil.filter { $0.value > now }
+
+        let candidates = rankedRoutes()
+        var hasReadyHigherTier = false
+        var earliestExpiry: TimeInterval? = nil
+        for cand in candidates where cand.tier < currentRouteTier {
+            if let until = routeCooldownUntil[cand.key], until > now {
+                if earliestExpiry == nil || until < earliestExpiry! {
+                    earliestExpiry = until
+                }
+            } else {
+                hasReadyHigherTier = true
+                break
+            }
+        }
+
+        let waitSec: TimeInterval
+        if hasReadyHigherTier {
+            // A strictly higher tier finished cooling down while our fallback WS was shaking hands.
+            waitSec = 0.05
+        } else if let expiry = earliestExpiry {
+            waitSec = max(0.3, (expiry - now) + 0.25)
+        } else if currentRouteTier >= 4 && autoDirectTransport && !isCellularOnlyPath {
+            // While connected over Tailscale / Ponte on Wi-Fi, gently re-kick AWDL discovery
+            // so a Mac that switched Wi-Fi recovers back to direct AWDL without restarting the app.
+            p2pBridge.kickDiscoveryIfUnverified()
+            waitSec = 15.0
+        } else {
+            return
+        }
+
+        higherTierRecheckTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(waitSec))
+            guard let self, !Task.isCancelled else { return }
+            self.higherTierRecheckTask = nil
+            if self.connected && !self.isManuallyDisconnected {
+                if self.currentRouteTier >= 4 && self.autoDirectTransport && !self.isCellularOnlyPath {
+                    self.p2pBridge.kickDiscoveryIfUnverified()
+                }
+                self.evaluatePreferredRoute(forceReconnect: false)
+            }
+        }
     }
 
     private func chooseRoute() -> RouteCandidate? {
@@ -634,12 +797,13 @@ final class RemoteClient: ObservableObject {
                 currentRouteTier = currentLive.tier
                 if target.tier >= currentLive.tier {
                     refreshPublishedTransport()
+                    scheduleHigherTierPromotionCheckIfNeeded()
                     return
                 }
             }
         }
 
-        if forceReconnect || target.key != activeRouteKey || (!connected && wsTask == nil) {
+        if forceReconnect || target.key != activeRouteKey || (!connected && wsTask == nil && reconnectTask == nil) {
             currentRouteKind = target.kind
             currentRouteTier = target.tier
             activeHost = target.host
@@ -648,6 +812,7 @@ final class RemoteClient: ObservableObject {
             connectToActiveRoute()
         } else {
             refreshPublishedTransport()
+            scheduleHigherTierPromotionCheckIfNeeded()
         }
     }
 
@@ -660,7 +825,7 @@ final class RemoteClient: ObservableObject {
         case .usb:
             activeTransport = .usb
         case .p2p:
-            activeTransport = .p2p
+            activeTransport = (preferUDP && p2pUDPActive) ? .p2pUDP : .p2pWS
         case .ponte:
             activeTransport = .ponte
         case .lan:
@@ -730,6 +895,33 @@ final class RemoteClient: ObservableObject {
             ptr = cur.pointee.ifa_next
         }
         return sawPhysicalEN
+    }
+
+    nonisolated private static func physicalENIPv4Signature() -> String {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return "" }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var entries: [String] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback,
+               let namePtr = cur.pointee.ifa_name,
+               let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: namePtr)
+                if name.hasPrefix("en") {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        entries.append("\(name)=\(String(cString: hostBuf))")
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return entries.sorted().joined(separator: ",")
     }
 
     private static func computeTag(_ token: String) -> Data {
@@ -811,7 +1003,7 @@ final class RemoteClient: ObservableObject {
         extraHosts = Array(list.dropFirst())
         tcpPort = profile.tcpPort > 0 ? profile.tcpPort : 47831
         udpPort = profile.udpPort > 0 ? profile.udpPort : 47832
-        token = profile.token
+        token = profile.token.trimmingCharacters(in: .whitespacesAndNewlines)
         preferUDP = profile.preferUDP
         autoDirectTransport = profile.autoDirectTransport
         isSwitchingProfile = false
@@ -851,7 +1043,7 @@ final class RemoteClient: ObservableObject {
         if let id, let idx = profiles.firstIndex(where: { $0.id == id }) {
             targetIdx = idx
         } else if id == nil, let idx = profiles.firstIndex(where: {
-            !cleanToken.isEmpty && $0.token == cleanToken
+            !cleanToken.isEmpty && $0.token.trimmingCharacters(in: .whitespacesAndNewlines) == cleanToken
         }) {
             targetIdx = idx
         } else {
@@ -1029,18 +1221,29 @@ final class RemoteClient: ObservableObject {
             }
         }
 
-        // Sequential 2.5s fast failover: if current candidate hangs while another address/path exists,
-        // cool down this route for 30s and advance seamlessly to the next tier (e.g. Tailscale -> Ponte).
+        // Sequential fast failover: if current candidate hangs while another address/path exists,
+        // cool down this route and advance seamlessly to the next tier (e.g. AWDL -> Tailscale -> Ponte).
+        // Give cold AWDL radio wakeups 4.5s (vs 2.5s for static IP); if AWDL times out, invalidate
+        // verifiedEndpoint and re-probe asynchronously so a broken AWDL peer never keeps interrupting Tailscale.
         routeFailoverTask?.cancel()
         routeFailoverTask = nil
         let attemptedKey = activeRouteKey
+        let attemptedKind = currentRouteKind
         let candidateCount = rankedRoutes().count
         if candidateCount > 1 {
+            let failoverMs = attemptedKind == .p2p ? 4500 : 2500
             routeFailoverTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(2500))
+                try? await Task.sleep(for: .milliseconds(failoverMs))
                 guard let self, !Task.isCancelled else { return }
                 if self.activeRouteKey == attemptedKey && !self.connected && !self.isManuallyDisconnected {
                     self.routeCooldownUntil[attemptedKey] = ProcessInfo.processInfo.systemUptime + self.routeCooldownSec
+                    if attemptedKind == .p2p {
+                        self.p2pAvailable = false
+                        self.p2pUDPActive = false
+                        self.p2pBridge.invalidateVerifiedAndReprobe()
+                    } else if !self.bonjourLANHost.isEmpty && attemptedKey == "lan:\(self.bonjourLANHost):\(self.bonjourLANPort)" {
+                        self.bonjourLANBridge.invalidateVerifiedAndReprobe()
+                    }
                     self.evaluatePreferredRoute(forceReconnect: true)
                 }
             }
@@ -1054,8 +1257,14 @@ final class RemoteClient: ObservableObject {
         }
         routeFailoverTask?.cancel()
         routeFailoverTask = nil
+        higherTierRecheckTask?.cancel()
+        higherTierRecheckTask = nil
         pingTask?.cancel()
         pingTask = nil
+        wsMoveInFlight = false
+        wsPendingMoveDX = 0
+        wsPendingMoveDY = 0
+        activeWSDrag = false
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         connected = false
@@ -1083,6 +1292,7 @@ final class RemoteClient: ObservableObject {
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled else { return }
+            self.reconnectTask = nil
             self.evaluatePreferredRoute(forceReconnect: true)
         }
     }
@@ -1100,6 +1310,7 @@ final class RemoteClient: ObservableObject {
                         self.routeFailoverTask = nil
                         self.routeCooldownUntil.removeValue(forKey: self.activeRouteKey)
                         self.refreshPublishedTransport()
+                        self.scheduleHigherTierPromotionCheckIfNeeded()
                     }
                     if case .string(let text) = message, let data = text.data(using: .utf8) {
                         self.handleIncoming(data)
@@ -1107,6 +1318,12 @@ final class RemoteClient: ObservableObject {
                     self.receiveLoop(for: task)
                 case .failure(let err):
                     let failedKey = self.activeRouteKey
+                    let failedKind = self.currentRouteKind
+                    self.wsMoveInFlight = false
+                    self.wsPendingMoveDX = 0
+                    self.wsPendingMoveDY = 0
+                    self.activeWSDrag = false
+                    self.wsTask = nil
                     self.connected = false
                     self.activeTransport = .offline
                     self.routeFailoverTask?.cancel()
@@ -1115,6 +1332,16 @@ final class RemoteClient: ObservableObject {
                     let now = ProcessInfo.processInfo.systemUptime
                     if !failedKey.isEmpty {
                         self.routeCooldownUntil[failedKey] = now + self.routeCooldownSec
+                        if failedKind == .p2p {
+                            self.p2pAvailable = false
+                            self.p2pUDPActive = false
+                            self.p2pBridge.invalidateVerifiedAndReprobe()
+                        } else if !self.bonjourLANHost.isEmpty && failedKey == "lan:\(self.bonjourLANHost):\(self.bonjourLANPort)" {
+                            self.bonjourLANBridge.invalidateVerifiedAndReprobe()
+                        }
+                    }
+                    if failedKind != .p2p && !self.p2pAvailable && self.autoDirectTransport {
+                        self.p2pBridge.kickDiscoveryIfUnverified()
                     }
                     self.closeUDP()
                     let hasBackupReady = self.rankedRoutes().contains {
@@ -1264,7 +1491,7 @@ final class RemoteClient: ObservableObject {
             return true
         }
         // Priority 2: Apple AWDL Peer-to-Peer UDP fast-lane (works across isolated hotel Wi-Fi!)
-        if currentRouteKind == .p2p && p2pBridge.sendUDP(packet) {
+        if currentRouteKind == .p2p && preferUDP && p2pBridge.sendUDP(packet) {
             return true
         }
         // Priority 3: Direct LAN UDP 120Hz channel
@@ -1273,11 +1500,86 @@ final class RemoteClient: ObservableObject {
         return true
     }
 
+    private static let maxPointerStepPerPacket: Double = 1200.0
+    private static let maxPendingWSMoveAxis: Double = 9600.0
+
+    private func drainPendingWSMove() {
+        guard !wsMoveInFlight, let task = wsTask else { return }
+        let clampedX = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, wsPendingMoveDX))
+        let clampedY = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, wsPendingMoveDY))
+        // Truncate toward zero so |rx| <= |wsPendingMoveDX| strictly (prevents ±0.05 rounding oscillation).
+        let rx = (clampedX * 10).rounded(.towardZero) / 10
+        let ry = (clampedY * 10).rounded(.towardZero) / 10
+        guard rx != 0 || ry != 0 else { return }
+        wsPendingMoveDX -= rx
+        wsPendingMoveDY -= ry
+        wsMoveInFlight = true
+        task.send(.string("{\"m\":[\(rx),\(ry)]}")) { [weak self] err in
+            Task { @MainActor [weak self] in
+                guard let self, self.wsTask === task else { return }
+                self.wsMoveInFlight = false
+                if err != nil {
+                    self.wsPendingMoveDX = 0
+                    self.wsPendingMoveDY = 0
+                    return
+                }
+                self.drainPendingWSMove()
+            }
+        }
+    }
+
+    private func flushPendingWSMoveBeforeAction() {
+        guard let task = wsTask else {
+            wsPendingMoveDX = 0
+            wsPendingMoveDY = 0
+            return
+        }
+        var chunks = 0
+        while chunks < 8 {
+            let clampedX = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, wsPendingMoveDX))
+            let clampedY = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, wsPendingMoveDY))
+            let rx = (clampedX * 10).rounded(.towardZero) / 10
+            let ry = (clampedY * 10).rounded(.towardZero) / 10
+            guard rx != 0 || ry != 0 else { break }
+            wsPendingMoveDX -= rx
+            wsPendingMoveDY -= ry
+            task.send(.string("{\"m\":[\(rx),\(ry)]}")) { _ in }
+            chunks += 1
+        }
+        wsPendingMoveDX = 0
+        wsPendingMoveDY = 0
+    }
+
     func sendPointerMove(dx: Double, dy: Double) {
-        if sendUDP(opcode: 1, v1: Float(dx), v2: Float(dy)) { return }
-        let rx = (dx * 10).rounded() / 10
-        let ry = (dy * 10).rounded() / 10
-        wsTask?.send(.string("{\"m\":[\(rx),\(ry)]}")) { _ in }
+        let mergedDX = max(-Self.maxPendingWSMoveAxis, min(Self.maxPendingWSMoveAxis, dx + wsPendingMoveDX))
+        let mergedDY = max(-Self.maxPendingWSMoveAxis, min(Self.maxPendingWSMoveAxis, dy + wsPendingMoveDY))
+        // Keep an active WS drag strictly FIFO on WS until drag-end, and never overtake an in-flight WS move.
+        if !activeWSDrag && !wsMoveInFlight {
+            var remX = mergedDX
+            var remY = mergedDY
+            let firstX = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, remX))
+            let firstY = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, remY))
+            if sendUDP(opcode: 1, v1: Float(firstX), v2: Float(firstY)) {
+                remX -= firstX
+                remY -= firstY
+                var extra = 0
+                while extra < 7 && (abs(remX) > 0.01 || abs(remY) > 0.01) {
+                    let stepX = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, remX))
+                    let stepY = max(-Self.maxPointerStepPerPacket, min(Self.maxPointerStepPerPacket, remY))
+                    guard sendUDP(opcode: 1, v1: Float(stepX), v2: Float(stepY)) else { break }
+                    remX -= stepX
+                    remY -= stepY
+                    extra += 1
+                }
+                wsPendingMoveDX = 0
+                wsPendingMoveDY = 0
+                return
+            }
+        }
+        guard wsTask != nil else { return }
+        wsPendingMoveDX = mergedDX
+        wsPendingMoveDY = mergedDY
+        drainPendingWSMove()
     }
 
     func sendPointerScroll(dx: Double, dy: Double) {
@@ -1292,13 +1594,29 @@ final class RemoteClient: ObservableObject {
     }
 
     func sendPointerDragStart() {
-        if sendUDP(opcode: 6, v1: 0, v2: 0) { return }
-        sendCommand(RemoteCommand(kind: "pointer-drag-start"))
+        // Stateful drag transitions MUST travel on a reliable FIFO channel (USB LRMUX TCP or WebSocket TCP)
+        // so UDP<->WS transitions, UDP packet loss, or out-of-order HTTP fallback can NEVER stick LeftMouseDown.
+        if currentRouteKind == .usb && !activeWSDrag && !wsMoveInFlight && wsPendingMoveDX == 0 && wsPendingMoveDY == 0 && sendUDP(opcode: 6, v1: 0, v2: 0) {
+            return
+        }
+        guard wsTask != nil, connected else { return }
+        activeWSDrag = true
+        flushPendingWSMoveBeforeAction()
+        sendCommand(RemoteCommand(kind: "pointer-drag-start"), allowHTTPFallback: false)
     }
 
     func sendPointerDragEnd() {
-        if sendUDP(opcode: 7, v1: 0, v2: 0) { return }
-        sendCommand(RemoteCommand(kind: "pointer-drag-end"))
+        if activeWSDrag {
+            activeWSDrag = false
+            flushPendingWSMoveBeforeAction()
+            sendCommand(RemoteCommand(kind: "pointer-drag-end"), allowHTTPFallback: true)
+            return
+        }
+        if currentRouteKind == .usb && sendUDP(opcode: 7, v1: 0, v2: 0) {
+            return
+        }
+        flushPendingWSMoveBeforeAction()
+        sendCommand(RemoteCommand(kind: "pointer-drag-end"), allowHTTPFallback: true)
     }
 
     func sendVolumeScrub(_ volume: Int) {
@@ -1394,7 +1712,11 @@ final class RemoteClient: ObservableObject {
         case "forward": code = 5
         default: code = 0
         }
-        if sendUDP(opcode: 3, v1: code, v2: 0) { return }
+        if !activeWSDrag && !wsMoveInFlight && wsPendingMoveDX == 0 && wsPendingMoveDY == 0 && sendUDP(opcode: 3, v1: code, v2: 0) {
+            return
+        }
+        activeWSDrag = false
+        flushPendingWSMoveBeforeAction()
         sendCommand(RemoteCommand(kind: "pointer-click", value: button))
     }
 
@@ -1476,7 +1798,7 @@ final class RemoteClient: ObservableObject {
         sendCommand(RemoteCommand(kind: "pointer-smooth", value: normalized))
     }
 
-    func sendCommand(_ command: RemoteCommand) {
+    func sendCommand(_ command: RemoteCommand, allowHTTPFallback: Bool = true) {
         if command.kind == "quit" || command.kind == "sleep" || command.kind == "lock"
             || command.kind == "lock-screen" || command.kind == "display-sleep"
             || (command.kind == "keep-awake" && command.value == "false") {
@@ -1491,13 +1813,13 @@ final class RemoteClient: ObservableObject {
 
         if let ws = wsTask, connected {
             ws.send(.string(text)) { [weak self] err in
-                if err != nil {
+                if err != nil && allowHTTPFallback {
                     Task { @MainActor [weak self] in
                         await self?.sendCommandHTTP(command)
                     }
                 }
             }
-        } else {
+        } else if allowHTTPFallback {
             Task { await sendCommandHTTP(command) }
         }
     }
@@ -1699,21 +2021,7 @@ final class RemoteClient: ObservableObject {
     // MARK: - Bonjour Zero-Config LAN Discovery
 
     func startBonjourDiscovery() {
-        bonjourBrowser?.cancel()
-        let browser = NWBrowser(for: .bonjour(type: "_livingroom._tcp", domain: nil), using: .tcp)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            let found: [DiscoveredMac] = results.compactMap { res in
-                if case let .service(name, _, _, _) = res.endpoint {
-                    return DiscoveredMac(name: name, endpoint: res.endpoint)
-                }
-                return nil
-            }
-            Task { @MainActor [weak self] in
-                self?.discovered = found
-            }
-        }
-        bonjourBrowser = browser
-        browser.start(queue: .main)
+        bonjourLANBridge.start()
     }
 
     private func enrichActiveProfileFromState(_ s: TVState) {

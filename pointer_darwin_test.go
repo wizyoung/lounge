@@ -203,6 +203,90 @@ func TestComputeAdaptiveDrainDiv(t *testing.T) {
 	if got := computeAdaptiveDrainDivForMode(lan, "on"); got < 1.6 || got > 2.6 {
 		t.Fatalf("mode=on expected drainDiv in [1.6, 2.6] on LAN, got %.2f", got)
 	}
+
+	// 6) Cross-Wi-Fi AWDL / TCP stall followed by clumped burst (<2.5ms): raw p95 is pulled down
+	//    to 11ms, yet maxGap=53.2ms + heavy clumping MUST engage smoothing!
+	awdlBurst := make([]float64, 32)
+	for i := range awdlBurst {
+		awdlBurst[i] = 0.5
+	}
+	awdlBurst[29] = 8.0
+	awdlBurst[30] = 11.0
+	awdlBurst[31] = 53.2
+	if got := computeAdaptiveDrainDiv(awdlBurst); got < 2.2 {
+		t.Fatalf("clumped AWDL burst (p95=11, max=53.2) expected smoothing drainDiv >= 2.2, got %.2f", got)
+	}
+
+	// 7) Large cross-Wi-Fi AWDL channel-hop stall (140ms) + clumped burst -> capped smooth
+	awdlLargeStall := make([]float64, 17)
+	for i := 0; i < 16; i++ {
+		awdlLargeStall[i] = 0.3
+	}
+	awdlLargeStall[16] = 140.0
+	if got := computeAdaptiveDrainDiv(awdlLargeStall); got != 2.6 {
+		t.Fatalf("140ms AWDL stall + burst expected drainDiv=2.6, got %.2f", got)
+	}
+
+	// 8) Single isolated brief user finger-lift pause (180ms) on clean 120Hz LAN -> stays 1.0 (no false smoothing!)
+	singlePause := make([]float64, 16)
+	for i := 0; i < 15; i++ {
+		singlePause[i] = 8.3
+	}
+	singlePause[15] = 180.0
+	if got := computeAdaptiveDrainDiv(singlePause); got != 1.0 {
+		t.Fatalf("single isolated finger pause on clean LAN expected drainDiv=1.0, got %.2f", got)
+	}
+
+	// 9) Cross-Wi-Fi AWDL 524ms superframe trace (96 samples ~0.8s: 1x 144ms blackout + 22 clumped <2.5ms packets + steady 8.3ms)
+	//    Raw p95 is only 16.8ms and avg is 8.2ms, yet smoothing MUST stay engaged across the full 524ms cycle!
+	awdlSuperframe := make([]float64, 96)
+	for i := range awdlSuperframe {
+		switch {
+		case i == 0:
+			awdlSuperframe[i] = 144.0
+		case i <= 22:
+			awdlSuperframe[i] = 0.6
+		case i == 90 || i == 91:
+			awdlSuperframe[i] = 16.8
+		default:
+			awdlSuperframe[i] = 8.3
+		}
+	}
+	if got := computeAdaptiveDrainDiv(awdlSuperframe); got < 2.5 {
+		t.Fatalf("96-sample AWDL superframe trace expected drainDiv >= 2.5, got %.2f", got)
+	}
+
+	// 10) Moderate cross-Wi-Fi jitter without heavy <2.5ms clumping (avg=9.4, p95=25.6, max=42.0) -> engages smoothing
+	awdlMod := make([]float64, 32)
+	for i := range awdlMod {
+		awdlMod[i] = 8.0
+	}
+	awdlMod[29] = 25.6
+	awdlMod[30] = 25.6
+	awdlMod[31] = 42.0
+	if got := computeAdaptiveDrainDiv(awdlMod); got < 1.35 {
+		t.Fatalf("moderate AWDL jitter (p95=25.6, max=42.0) expected drainDiv >= 1.35, got %.2f", got)
+	}
+}
+
+func TestAppNapPreventionLifecycle(t *testing.T) {
+	if isAppNapPrevented() {
+		t.Fatal("expected appNapPrevented=false before begin")
+	}
+	if !beginAppNapPrevention() {
+		t.Fatal("beginAppNapPrevention() returned false on darwin")
+	}
+	if !isAppNapPrevented() {
+		t.Fatal("expected appNapPrevented=true after begin")
+	}
+	// Idempotent second call must keep active without error
+	if !beginAppNapPrevention() || !isAppNapPrevented() {
+		t.Fatal("second beginAppNapPrevention() failed")
+	}
+	endAppNapPrevention()
+	if isAppNapPrevented() {
+		t.Fatal("expected appNapPrevented=false after end")
+	}
 }
 
 func TestReleaseHeldPointerStateConcurrencyAndSessionIsolation(t *testing.T) {

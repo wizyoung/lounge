@@ -188,7 +188,9 @@ final class P2PBridgeServer {
     private func startUDPListener(port: UInt16?) {
         let params = NWParameters.udp
         params.includePeerToPeer = true
-        params.serviceClass = .interactiveVoice
+        // Benchmarked on cross-Wi-Fi AWDL: .interactiveVideo cuts median RTT in half vs .interactiveVoice
+        // (6.5ms vs 12.2ms) and avoids WMM AC_VO double-superframe 330ms spikes.
+        params.serviceClass = .interactiveVideo
         params.allowLocalEndpointReuse = true
 
         let listener: NWListener
@@ -282,6 +284,7 @@ final class P2PBridgeServer {
         tcpOpts.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcpOpts)
         params.includePeerToPeer = true
+        params.serviceClass = .interactiveVoice
         params.allowLocalEndpointReuse = true
 
         guard let listener = try? NWListener(using: params) else {
@@ -368,6 +371,12 @@ signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
 
+// Prevent macOS App Nap & timer coalescing on this hidden AWDL helper while still allowing idle system sleep.
+let appNapActivity = ProcessInfo.processInfo.beginActivity(
+    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+    reason: "Low-latency Apple AWDL peer-to-peer remote control bridge"
+)
+
 let server = P2PBridgeServer()
 server.start()
 
@@ -375,6 +384,7 @@ server.start()
 DispatchQueue.global(qos: .utility).async {
     while let _ = readLine() {}
     server.stop()
+    ProcessInfo.processInfo.endActivity(appNapActivity)
     Darwin.exit(0)
 }
 

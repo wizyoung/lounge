@@ -311,6 +311,7 @@ func (rs *RemoteServer) handler() http.Handler {
 		snap := rs.controller.Snapshot()
 		writeJSON(w, map[string]any{
 			"pointerReady":    pointerPermission(),
+			"appNapPrevented": isAppNapPrevented(),
 			"screenLocked":    isMacScreenLocked(),
 			"clamshellClosed": isMacClamshellClosedNoExternal(),
 			"screenStream":    screenStreamDebugInfo(),

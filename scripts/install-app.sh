@@ -41,6 +41,8 @@ if [ -f "${PLIST}" ]; then
   /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "${PLIST}"
   /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "${PLIST}"
   /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoadsInWebContent bool true" "${PLIST}"
+  /usr/libexec/PlistBuddy -c "Delete :NSAppSleepDisabled" "${PLIST}" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :NSAppSleepDisabled bool true" "${PLIST}"
 fi
 
 # If the user created a local Code Signing certificate in Keychain Access,

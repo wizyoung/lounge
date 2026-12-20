@@ -97,6 +97,8 @@ func main() {
 	}
 
 	mygo.App.WhenReady(func() {
+		beginAppNapPrevention()
+
 		d := newDesktop(controller)
 		controller.execute = d.execute
 		controller.fastExecute = d.executeFast
@@ -105,17 +107,22 @@ func main() {
 
 		d.start()
 
+		var udpSrv *UDPPointerServer
+		var usbBridge *USBDirectBridge
+		var p2pBridge *P2PDirectBridge
+
 		remote, err := startRemote(controller, web)
 		if err != nil {
 			service.startupError = "手机遥控启动失败：" + err.Error()
 		} else {
 			service.remote = remote
-			udpSrv, udpErr := startUDPPointer(controller)
+			var udpErr error
+			udpSrv, udpErr = startUDPPointer(controller)
 			if udpErr != nil {
 				log.Printf("UDP pointer server skipped: %v", udpErr)
 			}
-			usbBridge := startUSBDirectBridge(controller)
-			p2pBridge := startP2PDirectBridge()
+			usbBridge = startUSBDirectBridge(controller)
+			p2pBridge = startP2PDirectBridge()
 			controller.onToken = func(newToken string) {
 				remote.UpdateToken(newToken)
 				if udpSrv != nil {
@@ -125,19 +132,23 @@ func main() {
 					usbBridge.UpdateToken(newToken)
 				}
 			}
-			mygo.App.OnQuit(func() {
-				remote.Close()
-				if udpSrv != nil {
-					udpSrv.Close()
-				}
-				if usbBridge != nil {
-					usbBridge.Close()
-				}
-				if p2pBridge != nil {
-					p2pBridge.Close()
-				}
-			})
 		}
+
+		mygo.App.OnQuit(func() {
+			if remote != nil {
+				remote.Close()
+			}
+			if udpSrv != nil {
+				udpSrv.Close()
+			}
+			if usbBridge != nil {
+				usbBridge.Close()
+			}
+			if p2pBridge != nil {
+				p2pBridge.Close()
+			}
+			endAppNapPrevention()
+		})
 
 		if err := mygo.GlobalShortcut.Register("CmdOrCtrl+Shift+H", func() {
 			go controller.Send(Command{Kind: "home"})

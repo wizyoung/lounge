@@ -1214,10 +1214,14 @@ struct ConnectionSheet: View {
         switch client.activeTransport {
         case .usb:
             return client.activeTransport.detailText
-        case .p2p:
+        case .p2pUDP:
             return client.p2pPeerName.isEmpty
                 ? client.activeTransport.detailText
-                : "隔空直连（AWDL）· \(client.p2pPeerName)"
+                : "隔空直连（AWDL UDP）· \(client.p2pPeerName)"
+        case .p2pWS:
+            return client.p2pPeerName.isEmpty
+                ? client.activeTransport.detailText
+                : "隔空直连（AWDL WS）· \(client.p2pPeerName)"
         case .lanUDP, .lanWS, .tailscale, .ponte:
             return "\(shownHost):\(shownPort) · \(client.activeTransport.detailText)"
         case .offline:
@@ -2303,7 +2307,7 @@ struct MoreSheet: View {
     private var transportIcon: String {
         switch client.activeTransport {
         case .usb: return "cable.connector"
-        case .p2p: return "dot.radiowaves.left.and.right"
+        case .p2pUDP, .p2pWS: return "dot.radiowaves.left.and.right"
         case .lanUDP, .lanWS: return "wifi"
         case .tailscale: return "network"
         case .ponte: return "globe.asia.australia.fill"
@@ -2314,7 +2318,8 @@ struct MoreSheet: View {
     private var transportTint: Color {
         switch client.activeTransport {
         case .usb: return Color(hex: "#30d158")
-        case .p2p: return Color(hex: "#64d2ff")
+        case .p2pUDP: return Color(hex: "#64d2ff")
+        case .p2pWS: return Color(hex: "#0a84ff")
         case .lanUDP, .lanWS: return Color(hex: "#30d158")
         case .tailscale: return Color(hex: "#38bdf8")
         case .ponte: return Color(hex: "#bf5af2")
@@ -2323,7 +2328,7 @@ struct MoreSheet: View {
     }
 
     private var activeDeviceTitle: String {
-        if !client.p2pPeerName.isEmpty && client.activeTransport == .p2p {
+        if !client.p2pPeerName.isEmpty && (client.activeTransport == .p2pUDP || client.activeTransport == .p2pWS) {
             return client.p2pPeerName
         }
         let name = client.activeDeviceDisplayName

@@ -155,7 +155,7 @@ var smoothPointer struct {
 	running         bool
 	initialized     bool
 
-	// Rolling telemetry (last 48 active samples ~0.4s for rapid LAN <-> WAN adaptation)
+	// Rolling telemetry (last 96 active samples ~0.8s so periodic 524ms AWDL superframe hops stay visible)
 	rxCount    int
 	lastRxTime time.Time
 	rxGapsMs   []float64
@@ -333,10 +333,33 @@ func getPointerSmoothModeLocked() string {
 
 func computeAdaptiveDrainParams(gapsMs []float64, mode string) (div float64, p95 float64) {
 	norm := normalizePointerSmoothMode(mode)
+	var maxGap float64
+	var secondMaxGap float64
+	var clumpCount int
+	var stall45Count int
+	var sum float64
 	if len(gapsMs) > 0 {
 		sorted := append([]float64(nil), gapsMs...)
 		sort.Float64s(sorted)
-		p95 = sorted[min(len(sorted)-1, int(float64(len(sorted))*0.95))]
+		p95Idx := min(len(sorted)-1, int(float64(len(sorted))*0.95))
+		// Guard against a single isolated user finger-lift pause (at sorted[len-1]) on small windows.
+		if len(sorted) >= 8 && p95Idx >= len(sorted)-1 {
+			p95Idx = len(sorted) - 2
+		}
+		p95 = sorted[p95Idx]
+		maxGap = sorted[len(sorted)-1]
+		if len(sorted) >= 2 {
+			secondMaxGap = sorted[len(sorted)-2]
+		}
+		for _, v := range sorted {
+			sum += v
+			if v < 2.5 {
+				clumpCount++
+			}
+			if v >= 45.0 {
+				stall45Count++
+			}
+		}
 	}
 	switch norm {
 	case "off":
@@ -345,37 +368,54 @@ func computeAdaptiveDrainParams(gapsMs []float64, mode string) (div float64, p95
 		if len(gapsMs) < 8 {
 			return 1.6, p95
 		}
-		d := 1.0 + math.Max(0, p95-14.0)*0.08
+		effGap := p95
+		if clumpCount >= 6 && clumpCount*5 >= len(gapsMs) && maxGap*0.75 > effGap {
+			effGap = maxGap * 0.75
+		}
+		if stall45Count >= 2 && secondMaxGap*0.75 > effGap {
+			effGap = secondMaxGap * 0.75
+		}
+		d := 1.0 + math.Max(0, effGap-14.0)*0.08
 		if d < 1.6 {
 			d = 1.6
 		}
 		if d > 2.6 {
 			d = 2.6
 		}
-		return d, p95
+		return d, effGap
 	default: // "auto"
 		if len(gapsMs) < 8 {
 			return 1.0, p95 // Zero-lag direct 1:1 passthrough until enough samples show genuine clumping
 		}
-		var sum float64
-		for _, v := range gapsMs {
-			sum += v
-		}
 		avg := sum / float64(len(gapsMs))
-		// Healthy Wi-Fi / USB / AWDL (~8-11ms average cadence, occasional 16-24ms beacon/frame hiccup):
-		// stay on 0ms raw 1:1 passthrough with zero viscous damping.
-		if p95 <= 22.0 || (avg <= 12.0 && p95 <= 26.0) {
-			return 1.0, p95
+		// Burst-clumping detector: on cross-Wi-Fi AWDL (524ms superframe) / WAN stalls, a 40-150ms
+		// blackout dumps 15-25 queued packets back-to-back (<2.5ms apart), pulling raw p95 and avg low.
+		clumpedBurst := clumpCount >= 6 && clumpCount*5 >= len(gapsMs) && maxGap >= 25.0
+		// Repeated >=45ms stalls within the 96-sample (~0.8s) window indicate periodic channel-hopping
+		// or WAN stalls (a single isolated user finger pause has stall45Count == 1 and clumpCount == 0).
+		periodicStalls := stall45Count >= 2
+		effGap := p95
+		if clumpedBurst && maxGap*0.75 > effGap {
+			effGap = maxGap * 0.75
 		}
-		// Genuine WAN / 5G Tailscale / Ponte packet clumping: continuous smooth ramp (no hard cliff)
-		d := 1.0 + (p95-20.0)*0.08
+		if periodicStalls && secondMaxGap*0.75 > effGap {
+			effGap = secondMaxGap * 0.75
+		}
+		// Healthy Wi-Fi / USB / same-channel AWDL (~8-11ms steady cadence, occasional 16-24ms hiccup
+		// with no >28ms stalls or burst clumping): stay on 0ms raw 1:1 passthrough.
+		mildSingleHiccup := avg <= 12.0 && effGap <= 25.0 && maxGap <= 28.0
+		if !clumpedBurst && !periodicStalls && (effGap <= 22.0 || mildSingleHiccup) {
+			return 1.0, effGap
+		}
+		// Genuine WAN / 5G Tailscale / Ponte / cross-Wi-Fi AWDL packet clumping: continuous smooth ramp
+		d := 1.0 + math.Max(0, effGap-20.0)*0.08
 		if d < 1.15 {
 			d = 1.15
 		}
 		if d > 2.6 {
 			d = 2.6
 		}
-		return d, p95
+		return d, effGap
 	}
 }
 
@@ -805,7 +845,7 @@ func emitMouseEvent(pt cursorPoint, eventType uint32, button uint32, clickState 
 		smoothPointer.emitCount++
 		if !smoothPointer.lastTxTime.IsZero() {
 			gap := float64(now.Sub(smoothPointer.lastTxTime).Microseconds()) / 1000.0
-			if gap < 120 {
+			if gap < 250 {
 				if len(smoothPointer.txGapsMs) >= 120 {
 					smoothPointer.txGapsMs = smoothPointer.txGapsMs[1:]
 				}
@@ -1357,11 +1397,13 @@ func postPointer(command Command, bounds mygo.Rectangle) error {
 				smoothPointer.emaRxGapMs = 0
 			} else {
 				gap := float64(now.Sub(smoothPointer.lastRxTime).Microseconds()) / 1000.0
-				if gap < 100 {
-					if len(smoothPointer.rxGapsMs) >= 32 {
-						smoothPointer.rxGapsMs = smoothPointer.rxGapsMs[1:]
+				if gap < 220 {
+					if len(smoothPointer.rxGapsMs) >= 96 {
+						copy(smoothPointer.rxGapsMs, smoothPointer.rxGapsMs[1:])
+						smoothPointer.rxGapsMs[len(smoothPointer.rxGapsMs)-1] = gap
+					} else {
+						smoothPointer.rxGapsMs = append(smoothPointer.rxGapsMs, gap)
 					}
-					smoothPointer.rxGapsMs = append(smoothPointer.rxGapsMs, gap)
 					if smoothPointer.emaRxGapMs <= 0 {
 						smoothPointer.emaRxGapMs = gap
 					} else {

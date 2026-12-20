@@ -2032,7 +2032,7 @@ struct ScreenShareView: View {
         switch client.activeTransport {
         case .usb:
             return client.activeTransport.detailText
-        case .p2p:
+        case .p2pUDP, .p2pWS:
             return client.p2pPeerName.isEmpty
                 ? client.activeTransport.detailText
                 : "\(client.activeTransport.detailText) · \(client.p2pPeerName)"

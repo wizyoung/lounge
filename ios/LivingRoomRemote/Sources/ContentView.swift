@@ -527,8 +527,10 @@ struct ContentView: View {
         switch client.activeTransport {
         case .usb, .lanUDP:
             return Color(hex: "#32d74b")
-        case .p2p:
+        case .p2pUDP:
             return Color(hex: "#64d2ff")
+        case .p2pWS:
+            return Color(hex: "#0a84ff")
         case .tailscale:
             return Color(hex: "#38bdf8")
         case .lanWS:
@@ -547,8 +549,10 @@ struct ContentView: View {
         switch client.activeTransport {
         case .usb, .lanUDP, .lanWS:
             return Color.white.opacity(0.62)
-        case .p2p:
+        case .p2pUDP:
             return Color(hex: "#64d2ff").opacity(0.92)
+        case .p2pWS:
+            return Color(hex: "#64d2ff").opacity(0.75)
         case .tailscale:
             return Color(hex: "#38bdf8").opacity(0.95)
         case .ponte:
