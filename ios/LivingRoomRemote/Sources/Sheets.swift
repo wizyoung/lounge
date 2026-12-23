@@ -278,6 +278,22 @@ struct ConnectionSheet: View {
                 .padding(.top, 14)
                 .padding(.bottom, 32)
             }
+
+            if let toast = client.toast {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.88), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+                        .padding(.bottom, 24)
+                }
+                .transition(.opacity)
+                .allowsHitTesting(false)
+            }
         }
         .preferredColorScheme(.dark)
         .presentationDragIndicator(.visible)
@@ -349,11 +365,16 @@ struct ConnectionSheet: View {
                 Text("设备与设置")
                     .font(.title3.weight(.bold))
                     .foregroundStyle(.white)
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(statusTint)
                         .frame(width: 6, height: 6)
-                    Text(client.isManuallyDisconnected ? "已手动断开" : (client.connected ? client.activeTransport.badgeText : "未连接"))
+                    if client.isRouteManuallyPinned && !client.isManuallyDisconnected {
+                        Image(systemName: client.isSearchingManualAWDL ? "magnifyingglass" : "pin.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(statusTint)
+                    }
+                    Text(headerStatusLabel)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.6))
                 }
@@ -438,6 +459,11 @@ struct ConnectionSheet: View {
                         .background(Color(hex: "#ff453a").opacity(0.16), in: Capsule())
                     }
 
+                    if !client.availableRouteOptions.isEmpty || client.isRouteManuallyPinned {
+                        Divider().overlay(Color.white.opacity(0.08))
+                        routeSwitcherRow
+                    }
+
                     if client.clamshellKeepaliveActive {
                         Divider().overlay(Color.white.opacity(0.08))
                         HStack(spacing: 8) {
@@ -460,25 +486,144 @@ struct ConnectionSheet: View {
             }
         } else if let err = client.lastError {
             glassCard(tint: Color(hex: "#ff9f0a").opacity(0.10), border: Color(hex: "#ff9f0a").opacity(0.32)) {
-                HStack(spacing: 11) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.subheadline)
+                VStack(spacing: 10) {
+                    HStack(spacing: 11) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(Color(hex: "#ff9f0a"))
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.88))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button("停止") {
+                            Haptics.shared.tap()
+                            client.pauseConnection()
+                        }
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color(hex: "#ff9f0a"))
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.88))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button("停止") {
-                        Haptics.shared.tap()
-                        client.pauseConnection()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(hex: "#ff9f0a").opacity(0.16), in: Capsule())
                     }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Color(hex: "#ff9f0a"))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color(hex: "#ff9f0a").opacity(0.16), in: Capsule())
+
+                    if !client.availableRouteOptions.isEmpty || client.isRouteManuallyPinned {
+                        Divider().overlay(Color.white.opacity(0.08))
+                        routeSwitcherRow
+                    }
                 }
+            }
+        } else if !client.token.isEmpty && (!client.availableRouteOptions.isEmpty || client.isRouteManuallyPinned) {
+            glassCard {
+                routeSwitcherRow
+            }
+        }
+    }
+
+    private var headerStatusLabel: String {
+        if client.isManuallyDisconnected { return "已手动断开" }
+        if client.isSearchingManualAWDL { return "正在搜索 AWDL 隔空…" }
+        guard client.connected else { return "未连接" }
+        return client.isRouteManuallyPinned
+            ? "\(client.activeTransport.badgeText) · 手动"
+            : client.activeTransport.badgeText
+    }
+
+    private var routeModeAccent: Color {
+        if client.isSearchingManualAWDL {
+            return Color(hex: "#64d2ff")
+        }
+        if let pinned = client.manualRouteSelection {
+            switch pinned {
+            case .usb, .lan: return Color(hex: "#30d158")
+            case .awdl: return Color(hex: "#64d2ff")
+            case .tailscale: return Color(hex: "#38bdf8")
+            case .ponte: return Color(hex: "#d896ff")
+            }
+        }
+        switch client.activeTransport {
+        case .usb, .lanUDP, .lanWS: return Color(hex: "#30d158")
+        case .p2pUDP, .p2pWS: return Color(hex: "#64d2ff")
+        case .tailscale, .tunnel: return Color(hex: "#38bdf8")
+        case .ponte: return Color(hex: "#d896ff")
+        case .offline: return Color(hex: "#ff9f0a")
+        }
+    }
+
+    private var routeMenuButtonTitle: String {
+        if client.isSearchingManualAWDL {
+            return "搜索 AWDL…"
+        }
+        if client.isRouteManuallyPinned {
+            return client.manualRouteDisplayLabel
+        }
+        return client.connected ? "自动 · \(client.activeTransport.badgeText)" : "自动优选"
+    }
+
+    private var routeSwitcherRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: client.isRouteManuallyPinned ? "pin.fill" : "arrow.triangle.branch")
+                .font(.caption)
+                .foregroundStyle(routeModeAccent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("连接方式")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.86))
+                Text(client.isSearchingManualAWDL
+                     ? "正在搜索附近 AWDL，未找到将恢复自动"
+                     : (client.isRouteManuallyPinned
+                        ? "临时锁定 · 断开或切设备自动恢复"
+                        : "自动优选 · 可临时手动切换"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.48))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Menu {
+                Button {
+                    Haptics.shared.tap()
+                    client.selectAutoRoute()
+                } label: {
+                    Text(client.manualRouteSelection == nil ? "自动优选 · 当前" : "自动优选")
+                    Text(client.manualRouteSelection == nil
+                         ? (client.connected ? "当前：\(client.activeTransport.badgeText)" : "按默认优先级自动选择")
+                         : "恢复默认优先级")
+                    Image(systemName: client.manualRouteSelection == nil ? "checkmark" : "sparkles")
+                }
+
+                Divider()
+
+                ForEach(client.availableRouteOptions) { opt in
+                    let isPinnedThis = client.manualRouteSelection == opt.selection
+                    Button {
+                        Haptics.shared.click()
+                        client.selectManualRoute(opt.selection)
+                    } label: {
+                        Text(isPinnedThis
+                             ? "\(opt.title) · 已锁定"
+                             : (opt.isCurrentlyActive && client.manualRouteSelection == nil ? "\(opt.title) · 当前" : opt.title))
+                        Text(opt.subtitle)
+                        Image(systemName: isPinnedThis ? "pin.fill" : opt.systemImage)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if client.isRouteManuallyPinned {
+                        Image(systemName: client.isSearchingManualAWDL ? "magnifyingglass" : "pin.fill")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    Text(routeMenuButtonTitle)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(routeModeAccent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(routeModeAccent.opacity(0.14), in: Capsule())
+                .overlay(Capsule().strokeBorder(routeModeAccent.opacity(0.28), lineWidth: 0.75))
             }
         }
     }
@@ -553,9 +698,14 @@ struct ConnectionSheet: View {
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
                                         if isCurrent {
-                                            let badgeLabel = client.isManuallyDisconnected
-                                                ? "已断开"
-                                                : (client.connected ? client.activeTransport.badgeText : "当前")
+                                            let badgeLabel: String = {
+                                                if client.isManuallyDisconnected { return "已断开" }
+                                                if client.isSearchingManualAWDL { return "搜索 AWDL…" }
+                                                guard client.connected else { return "当前" }
+                                                return client.isRouteManuallyPinned
+                                                    ? "\(client.activeTransport.badgeText) · 手动"
+                                                    : client.activeTransport.badgeText
+                                            }()
                                             let badgeTint: Color = client.isManuallyDisconnected
                                                 ? .white.opacity(0.48)
                                                 : (client.connected ? Color(hex: "#30d158") : Color(hex: "#ff9f0a"))
@@ -1211,22 +1361,24 @@ struct ConnectionSheet: View {
     private var connectedStatusSummary: String {
         let shownHost = client.activeHost.isEmpty ? client.host : client.activeHost
         let shownPort = client.activePort > 0 ? client.activePort : client.tcpPort
+        let base: String
         switch client.activeTransport {
         case .usb:
-            return client.activeTransport.detailText
+            base = client.activeTransport.detailText
         case .p2pUDP:
-            return client.p2pPeerName.isEmpty
+            base = client.p2pPeerName.isEmpty
                 ? client.activeTransport.detailText
                 : "隔空直连（AWDL UDP）· \(client.p2pPeerName)"
         case .p2pWS:
-            return client.p2pPeerName.isEmpty
+            base = client.p2pPeerName.isEmpty
                 ? client.activeTransport.detailText
                 : "隔空直连（AWDL WS）· \(client.p2pPeerName)"
-        case .lanUDP, .lanWS, .tailscale, .ponte:
-            return "\(shownHost):\(shownPort) · \(client.activeTransport.detailText)"
+        case .lanUDP, .lanWS, .tailscale, .tunnel, .ponte:
+            base = "\(shownHost):\(shownPort) · \(client.activeTransport.detailText)"
         case .offline:
             return "重连中"
         }
+        return (client.isRouteManuallyPinned && !client.isSearchingManualAWDL) ? "\(base) · 手动锁定" : base
     }
 
     private func saveAndConnect() {
@@ -2309,7 +2461,7 @@ struct MoreSheet: View {
         case .usb: return "cable.connector"
         case .p2pUDP, .p2pWS: return "dot.radiowaves.left.and.right"
         case .lanUDP, .lanWS: return "wifi"
-        case .tailscale: return "network"
+        case .tailscale, .tunnel: return "network"
         case .ponte: return "globe.asia.australia.fill"
         case .offline: return "wifi.slash"
         }
@@ -2321,7 +2473,7 @@ struct MoreSheet: View {
         case .p2pUDP: return Color(hex: "#64d2ff")
         case .p2pWS: return Color(hex: "#0a84ff")
         case .lanUDP, .lanWS: return Color(hex: "#30d158")
-        case .tailscale: return Color(hex: "#38bdf8")
+        case .tailscale, .tunnel: return Color(hex: "#38bdf8")
         case .ponte: return Color(hex: "#bf5af2")
         case .offline: return Color(hex: "#ff9f0a")
         }
@@ -2357,11 +2509,20 @@ struct MoreSheet: View {
                             Text("控制中心")
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(.white)
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 Circle()
                                     .fill(transportTint)
                                     .frame(width: 6, height: 6)
-                                Text(client.activeTransport.badgeText)
+                                if client.isRouteManuallyPinned && !client.isManuallyDisconnected {
+                                    Image(systemName: client.isSearchingManualAWDL ? "magnifyingglass" : "pin.fill")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(transportTint)
+                                }
+                                Text(client.isSearchingManualAWDL
+                                     ? "搜索 AWDL…"
+                                     : (client.isRouteManuallyPinned && client.connected
+                                        ? "\(client.activeTransport.badgeText) · 手动"
+                                        : client.activeTransport.badgeText))
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.white.opacity(0.62))
                             }

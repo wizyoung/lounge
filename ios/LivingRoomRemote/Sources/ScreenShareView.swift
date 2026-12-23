@@ -2036,7 +2036,7 @@ struct ScreenShareView: View {
             return client.p2pPeerName.isEmpty
                 ? client.activeTransport.detailText
                 : "\(client.activeTransport.detailText) · \(client.p2pPeerName)"
-        case .lanUDP, .lanWS, .tailscale, .ponte:
+        case .lanUDP, .lanWS, .tailscale, .tunnel, .ponte:
             let shownHost = client.activeHost.isEmpty ? client.host : client.activeHost
             return "\(client.activeTransport.detailText) (\(shownHost))"
         case .offline:

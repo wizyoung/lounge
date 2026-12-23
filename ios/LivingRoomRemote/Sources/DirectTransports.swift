@@ -472,7 +472,7 @@ final class P2PDirectBridge: @unchecked Sendable {
 
     /// Re-kicks AWDL discovery/probing when the Mac switched Wi-Fi or after temporary cold-start
     /// probe exhaustion, throttled so it never creates background chatter.
-    func kickDiscoveryIfUnverified() {
+    func kickDiscoveryIfUnverified(force: Bool = false) {
         queue.async { [weak self] in
             guard let self, !self.token.isEmpty else { return }
             guard self.verifiedEndpoint == nil else {
@@ -481,17 +481,17 @@ final class P2PDirectBridge: @unchecked Sendable {
                 if !isReady {
                     let now = ProcessInfo.processInfo.systemUptime
                     if let conn = self.udpConn {
-                        if now - self.lastUDPPingSentAt >= 3.0 {
+                        if force || now - self.lastUDPPingSentAt >= 3.0 {
                             self.sendAWDLUDPPingLocked(conn: conn, gen: self.udpGeneration, enforceTimeout: false)
                         }
-                    } else if let host = self.udpLastHost, self.verifiedUDPPort > 0, now - self.lastUDPPingSentAt >= 3.0 {
+                    } else if let host = self.udpLastHost, self.verifiedUDPPort > 0, (force || now - self.lastUDPPingSentAt >= 3.0) {
                         self.setupAWDLUDPLocked(host: host, port: self.verifiedUDPPort)
                     }
                 }
                 return
             }
             let now = ProcessInfo.processInfo.systemUptime
-            guard now - self.lastDiscoveryKickAt >= 8.0 else { return }
+            guard force || (now - self.lastDiscoveryKickAt >= 8.0) else { return }
             self.lastDiscoveryKickAt = now
             self.ensureStartedLocked()
             self.probeRetryCount = 0

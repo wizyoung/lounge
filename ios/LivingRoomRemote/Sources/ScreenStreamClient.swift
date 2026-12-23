@@ -670,10 +670,10 @@ final class ScreenStreamClient: ObservableObject {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedHost.contains("://"), let parsed = URLComponents(string: trimmedHost) {
             comps.scheme = (parsed.scheme == "https" || parsed.scheme == "wss") ? "wss" : "ws"
-            comps.host = parsed.host
+            comps.host = parsed.host.map { RemoteClient.urlHostLiteral($0) }
             comps.port = parsed.port ?? port
         } else {
-            comps.host = trimmedHost
+            comps.host = RemoteClient.urlHostLiteral(trimmedHost)
             comps.port = port
         }
         let sid = UUID().uuidString
@@ -763,10 +763,10 @@ final class ScreenStreamClient: ObservableObject {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedHost.contains("://"), let parsed = URLComponents(string: trimmedHost) {
             comps.scheme = (parsed.scheme == "https" || parsed.scheme == "wss") ? "wss" : "ws"
-            comps.host = parsed.host
+            comps.host = parsed.host.map { RemoteClient.urlHostLiteral($0) }
             comps.port = parsed.port ?? port
         } else {
-            comps.host = trimmedHost
+            comps.host = RemoteClient.urlHostLiteral(trimmedHost)
             comps.port = port
         }
         comps.path = "/ws/audio"

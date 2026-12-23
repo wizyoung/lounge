@@ -17,7 +17,8 @@ enum ActiveTransport: Equatable {
     case p2pUDP    // Apple AWDL Peer-to-Peer + 120Hz UDP pointer
     case p2pWS     // Apple AWDL Peer-to-Peer TCP/WS fallback
     case lanWS     // Direct LAN Wi-Fi TCP/WS
-    case tailscale // Tailscale / VPN subnet tunnel
+    case tailscale // Tailscale mesh tunnel
+    case tunnel    // Off-LAN private subnet tunnel (non-Tailscale)
     case ponte     // Surge Ponte remote mesh
     case offline
 
@@ -29,6 +30,7 @@ enum ActiveTransport: Equatable {
         case .p2pWS: return "AWDL WS"
         case .lanWS: return "局域网 WS"
         case .tailscale: return "Tailscale"
+        case .tunnel: return "内网隧道"
         case .ponte: return "Surge Ponte"
         case .offline: return "重连中"
         }
@@ -42,10 +44,50 @@ enum ActiveTransport: Equatable {
         case .p2pWS: return "隔空点对点直连（AWDL WebSocket）"
         case .lanWS: return "局域网直连（WebSocket）"
         case .tailscale: return "Tailscale 隧道直连"
+        case .tunnel: return "内网隧道直连"
         case .ponte: return "Surge Ponte 远程通道"
         case .offline: return "等待连接"
         }
     }
+}
+
+enum ManualRouteSelection: Equatable, Hashable {
+    case usb
+    case lan(host: String, port: Int)
+    case awdl
+    case tailscale(host: String, port: Int)
+    case ponte(host: String, port: Int)
+
+    var displayName: String {
+        switch self {
+        case .usb: return "USB 有线"
+        case .lan: return "局域网"
+        case .awdl: return "AWDL 隔空"
+        case .tailscale(let host, _):
+            return RemoteClient.isExplicitTailscaleAddress(host) ? "Tailscale" : "内网隧道"
+        case .ponte: return "Surge Ponte"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .usb: return "cable.connector"
+        case .lan: return "wifi"
+        case .awdl: return "dot.radiowaves.left.and.right"
+        case .tailscale: return "network"
+        case .ponte: return "globe.asia.australia.fill"
+        }
+    }
+}
+
+struct SelectableRouteOption: Identifiable, Equatable {
+    let selection: ManualRouteSelection
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    let isReady: Bool
+    let isCurrentlyActive: Bool
+    var id: ManualRouteSelection { selection }
 }
 
 @MainActor
@@ -72,8 +114,13 @@ final class RemoteClient: ObservableObject {
     @Published var activeHost: String = ""
     @Published var activePort: Int = 47831
     @Published var activeRouteKey: String = ""
+    @Published private(set) var manualRouteSelection: ManualRouteSelection? = nil
+    @Published private(set) var isSearchingManualAWDL: Bool = false
     @Published var clamshellKeepaliveActive: Bool = false
     @Published var isManuallyDisconnected: Bool = false
+
+    var isRouteManuallyPinned: Bool { manualRouteSelection != nil }
+    var manualRouteDisplayLabel: String { manualRouteSelection?.displayName ?? "自动优选" }
 
     // Multi-Mac device profiles (supports switching seamlessly between 2+ Macs)
     @Published var profiles: [SavedMacProfile] = []
@@ -183,12 +230,33 @@ final class RemoteClient: ObservableObject {
         return Self.isPonteAddress(target)
     }
 
-    static func isPonteAddress(_ rawHost: String) -> Bool {
+    nonisolated static func isPonteAddress(_ rawHost: String) -> Bool {
         splitHostPort(rawHost, defaultPort: 47831).host.lowercased().hasSuffix(".sgponte")
     }
 
+    nonisolated static func urlHostLiteral(_ rawHost: String) -> String {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
+    nonisolated static func isExplicitTailscaleAddress(_ rawHost: String) -> Bool {
+        let clean = splitHostPort(rawHost, defaultPort: 47831).host.lowercased()
+        if clean.hasSuffix(".ts.net") || clean.hasPrefix("fd7a:115c:a1e0:") {
+            return true
+        }
+        var targetAddr = in_addr()
+        guard inet_pton(AF_INET, clean, &targetAddr) == 1 else { return false }
+        let val = UInt32(bigEndian: targetAddr.s_addr)
+        let o1 = (val >> 24) & 0xFF
+        let o2 = (val >> 16) & 0xFF
+        return o1 == 100 && (o2 & 0xC0) == 64
+    }
+
     /// Parses optional `host:port` (preserving bare IPv6 literals) cleanly without breaking hostnames.
-    static func splitHostPort(_ raw: String, defaultPort: Int) -> (host: String, port: Int) {
+    nonisolated static func splitHostPort(_ raw: String, defaultPort: Int) -> (host: String, port: Int) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ("", defaultPort) }
         if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
@@ -314,6 +382,9 @@ final class RemoteClient: ObservableObject {
             UserDefaults.standard.set(autoDirectTransport, forKey: "lr.autoDirectTransport")
             guard !isSwitchingProfile else { return }
             syncActiveProfileFlags()
+            if !autoDirectTransport, let pinned = manualRouteSelection, (pinned == .usb || pinned == .awdl) {
+                clearManualRouteState()
+            }
             routeCooldownUntil.removeAll()
             evaluatePreferredRoute(forceReconnect: true)
         }
@@ -329,8 +400,13 @@ final class RemoteClient: ObservableObject {
     private let bonjourLANBridge = BonjourLANBridge()
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "lr.net.pathmonitor", qos: .utility)
-    private var isCellularOnlyPath: Bool = false
+    @Published private(set) var isCellularOnlyPath: Bool = false
     private var lastPhysicalENSignature: String = ""
+    private var manualAWDLSearchTask: Task<Void, Never>?
+    private var manualRouteFailureCount: Int = 0
+    private var manualRouteEverConnected: Bool = false
+    private var manualRouteConnectedAt: TimeInterval = 0
+    private var pendingManualConnectToast: String? = nil
     private var clamshellKeepalive: RFBKeepaliveSession?
     private var clamshellKeepaliveAttachedAt: TimeInterval = 0
     private var clamshellBackgroundReleaseTask: Task<Void, Never>?
@@ -503,6 +579,14 @@ final class RemoteClient: ObservableObject {
                         self.lastVerifiedP2PIdentity = identity
                         self.clearCooldowns(withPrefix: "p2p:")
                     }
+                    if self.manualRouteSelection == .awdl && self.isSearchingManualAWDL {
+                        self.manualAWDLSearchTask?.cancel()
+                        self.manualAWDLSearchTask = nil
+                        self.isSearchingManualAWDL = false
+                        self.clearCooldowns(withPrefix: "p2p:")
+                        self.evaluatePreferredRoute(forceReconnect: true)
+                        return
+                    }
                 }
                 self.evaluatePreferredRoute(forceReconnect: false)
             }
@@ -522,7 +606,7 @@ final class RemoteClient: ObservableObject {
                 self.bonjourLANPort = ready ? lanPort : 0
                 self.bonjourLANPeerName = ready ? name : ""
                 if ready && !lanHost.isEmpty && lanPort > 0 {
-                    let key = "lan:\(lanHost):\(lanPort)"
+                    let key = "lan:\(lanHost.lowercased()):\(lanPort)"
                     if self.lastVerifiedBonjourKey != key {
                         // Only clear cooldown when Bonjour resolved a NEW IP/port (e.g. DHCP changed
                         // or network/Mac switched), preventing HTTP-ok/WS-fail reconnect loops.
@@ -549,6 +633,7 @@ final class RemoteClient: ObservableObject {
                 self.isCellularOnlyPath = cellularOnly
                 self.lastPhysicalENSignature = sig
                 if cellularChanged || subnetChanged {
+                    self.objectWillChange.send()
                     self.routeCooldownUntil.removeAll()
                     self.bonjourNetworkEpoch &+= 1
                     self.bonjourLANHost = ""
@@ -594,6 +679,15 @@ final class RemoteClient: ObservableObject {
     func handleBackgroundTransition() {
         higherTierRecheckTask?.cancel()
         higherTierRecheckTask = nil
+        if isSearchingManualAWDL {
+            manualAWDLSearchTask?.cancel()
+            manualAWDLSearchTask = nil
+            isSearchingManualAWDL = false
+            if manualRouteSelection == .awdl && !manualRouteEverConnected {
+                manualRouteSelection = nil
+                pendingManualConnectToast = nil
+            }
+        }
         #if !targetEnvironment(macCatalyst)
         beginBackgroundKeepaliveTask()
         #endif
@@ -660,7 +754,7 @@ final class RemoteClient: ObservableObject {
         let host: String
         let port: Int
         let tier: Int // 1=USB, 2=True LAN, 3=AWDL, 4=Tailscale, 5=Surge Ponte
-        var key: String { "\(kind.rawValue):\(host):\(port)" }
+        var key: String { "\(kind.rawValue):\(host.lowercased()):\(port)" }
     }
 
     /// Auto-tiers every available path for the active Mac with zero hardcoding:
@@ -674,16 +768,20 @@ final class RemoteClient: ObservableObject {
         var localLAN: [RouteCandidate] = []
         var tailscale: [RouteCandidate] = []
         var ponte: [RouteCandidate] = []
+        var seenKeys = Set<String>()
 
         for raw in configuredHosts {
             let hp = Self.splitHostPort(raw, defaultPort: tcpPort)
             guard !hp.host.isEmpty else { continue }
             if Self.isPonteAddress(hp.host) {
-                ponte.append(RouteCandidate(kind: .ponte, host: hp.host, port: hp.port, tier: 5))
+                let cand = RouteCandidate(kind: .ponte, host: hp.host, port: hp.port, tier: 5)
+                if seenKeys.insert(cand.key).inserted { ponte.append(cand) }
             } else if Self.isTailscaleOrOffLanTunnel(host: hp.host, isCellularOnly: isCellularOnlyPath) {
-                tailscale.append(RouteCandidate(kind: .lan, host: hp.host, port: hp.port, tier: 4))
+                let cand = RouteCandidate(kind: .lan, host: hp.host, port: hp.port, tier: 4)
+                if seenKeys.insert(cand.key).inserted { tailscale.append(cand) }
             } else {
-                localLAN.append(RouteCandidate(kind: .lan, host: hp.host, port: hp.port, tier: 2))
+                let cand = RouteCandidate(kind: .lan, host: hp.host, port: hp.port, tier: 2)
+                if seenKeys.insert(cand.key).inserted { localLAN.append(cand) }
             }
         }
 
@@ -707,6 +805,238 @@ final class RemoteClient: ObservableObject {
         return out
     }
 
+    var availableRouteOptions: [SelectableRouteOption] {
+        guard !token.isEmpty else { return [] }
+        let candidates = rankedRoutes()
+        var options: [SelectableRouteOption] = []
+
+        if let usb = candidates.first(where: { $0.kind == .usb }) {
+            options.append(SelectableRouteOption(
+                selection: .usb,
+                title: "USB 有线",
+                subtitle: "<1ms 有线直连",
+                systemImage: "cable.connector",
+                isReady: true,
+                isCurrentlyActive: connected && activeRouteKey == usb.key
+            ))
+        }
+
+        for lan in candidates where lan.kind == .lan && lan.tier == 2 {
+            let isBonjour = !bonjourLANHost.isEmpty
+                && lan.host.lowercased() == bonjourLANHost.lowercased()
+                && lan.port == bonjourLANPort
+            let addrLabel = lan.port == 47831 ? lan.host : "\(lan.host):\(lan.port)"
+            options.append(SelectableRouteOption(
+                selection: .lan(host: lan.host.lowercased(), port: lan.port),
+                title: "局域网",
+                subtitle: isBonjour ? "\(addrLabel) · Bonjour" : addrLabel,
+                systemImage: "wifi",
+                isReady: true,
+                isCurrentlyActive: connected && currentRouteTier == 2 && activeRouteKey == lan.key
+            ))
+        }
+
+        if autoDirectTransport {
+            let p2pCand = candidates.first(where: { $0.kind == .p2p })
+            let awdlSubtitle: String
+            if p2pCand != nil {
+                awdlSubtitle = p2pUDPActive ? "附近就绪 · UDP 120Hz" : "附近就绪"
+            } else if isSearchingManualAWDL {
+                awdlSubtitle = "正在搜索附近设备…"
+            } else {
+                awdlSubtitle = "未发现（点击尝试搜索）"
+            }
+            options.append(SelectableRouteOption(
+                selection: .awdl,
+                title: "AWDL 隔空",
+                subtitle: awdlSubtitle,
+                systemImage: "dot.radiowaves.left.and.right",
+                isReady: p2pCand != nil,
+                isCurrentlyActive: connected && currentRouteKind == .p2p
+            ))
+        }
+
+        for ts in candidates where ts.kind == .lan && ts.tier == 4 {
+            let sel = ManualRouteSelection.tailscale(host: ts.host.lowercased(), port: ts.port)
+            let addrLabel = ts.port == 47831 ? ts.host : "\(ts.host):\(ts.port)"
+            options.append(SelectableRouteOption(
+                selection: sel,
+                title: sel.displayName,
+                subtitle: addrLabel,
+                systemImage: "network",
+                isReady: true,
+                isCurrentlyActive: connected && currentRouteTier == 4 && activeRouteKey == ts.key
+            ))
+        }
+
+        for ponte in candidates where ponte.kind == .ponte {
+            let addrLabel = ponte.port == 47831 ? ponte.host : "\(ponte.host):\(ponte.port)"
+            options.append(SelectableRouteOption(
+                selection: .ponte(host: ponte.host.lowercased(), port: ponte.port),
+                title: "Surge Ponte",
+                subtitle: addrLabel,
+                systemImage: "globe.asia.australia.fill",
+                isReady: true,
+                isCurrentlyActive: connected && currentRouteKind == .ponte && activeRouteKey == ponte.key
+            ))
+        }
+
+        return options
+    }
+
+    private func candidateMatches(_ cand: RouteCandidate, selection: ManualRouteSelection) -> Bool {
+        switch selection {
+        case .usb:
+            return cand.kind == .usb
+        case .lan(let h, let p):
+            return cand.kind == .lan && cand.tier == 2 && cand.host.lowercased() == h.lowercased() && cand.port == p
+        case .awdl:
+            return cand.kind == .p2p
+        case .tailscale(let h, let p):
+            return cand.kind == .lan && cand.tier == 4 && cand.host.lowercased() == h.lowercased() && cand.port == p
+        case .ponte(let h, let p):
+            return cand.kind == .ponte && cand.host.lowercased() == h.lowercased() && cand.port == p
+        }
+    }
+
+    private func routeKeyMatchesSelection(key: String, kind: RouteKind, tier: Int, selection: ManualRouteSelection) -> Bool {
+        switch selection {
+        case .usb:
+            return kind == .usb
+        case .lan(let h, let p):
+            return kind == .lan && tier == 2 && key == "lan:\(h.lowercased()):\(p)"
+        case .awdl:
+            return kind == .p2p
+        case .tailscale(let h, let p):
+            return kind == .lan && tier == 4 && key == "lan:\(h.lowercased()):\(p)"
+        case .ponte(let h, let p):
+            return kind == .ponte && key == "ponte:\(h.lowercased()):\(p)"
+        }
+    }
+
+    private func clearManualRouteState() {
+        manualAWDLSearchTask?.cancel()
+        manualAWDLSearchTask = nil
+        isSearchingManualAWDL = false
+        manualRouteSelection = nil
+        manualRouteFailureCount = 0
+        manualRouteEverConnected = false
+        manualRouteConnectedAt = 0
+        pendingManualConnectToast = nil
+    }
+
+    /// Temporarily pins the active Mac session to a specific route (in-memory only).
+    /// Automatically falls back to Auto priority if the pinned route fails or disappears.
+    func selectManualRoute(_ selection: ManualRouteSelection) {
+        guard !token.isEmpty else { return }
+        manualAWDLSearchTask?.cancel()
+        manualAWDLSearchTask = nil
+        isSearchingManualAWDL = false
+        isManuallyDisconnected = false
+        manualRouteFailureCount = 0
+
+        if selection == .awdl && (!p2pAvailable || p2pLocalPort <= 0) {
+            guard autoDirectTransport else {
+                clearManualRouteState()
+                Haptics.shared.error()
+                showToast("请先在设备设置中开启「自动优选直连」")
+                return
+            }
+            manualRouteSelection = .awdl
+            manualRouteEverConnected = false
+            isSearchingManualAWDL = true
+            pendingManualConnectToast = "已切换至 AWDL 隔空"
+            showToast("正在搜索附近的 AWDL 隔空…")
+            p2pBridge.kickDiscoveryIfUnverified(force: true)
+            manualAWDLSearchTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(6500))
+                guard let self, !Task.isCancelled else { return }
+                guard self.manualRouteSelection == .awdl && self.isSearchingManualAWDL else { return }
+                self.isSearchingManualAWDL = false
+                self.manualAWDLSearchTask = nil
+                self.manualRouteSelection = nil
+                self.pendingManualConnectToast = nil
+                Haptics.shared.error()
+                self.showToast("未发现附近的 AWDL 隔空，已恢复自动优选")
+                self.evaluatePreferredRoute(forceReconnect: !self.connected)
+            }
+            return
+        }
+
+        let candidates = rankedRoutes()
+        guard let target = candidates.first(where: { candidateMatches($0, selection: selection) }) else {
+            clearManualRouteState()
+            Haptics.shared.error()
+            showToast("\(selection.displayName) 当前不可用，已保持自动优选")
+            evaluatePreferredRoute(forceReconnect: !connected)
+            return
+        }
+
+        manualRouteSelection = selection
+        routeCooldownUntil.removeValue(forKey: target.key)
+
+        if connected && activeRouteKey == target.key && currentRouteTier == target.tier {
+            manualRouteEverConnected = true
+            manualRouteConnectedAt = ProcessInfo.processInfo.systemUptime
+            pendingManualConnectToast = nil
+            higherTierRecheckTask?.cancel()
+            higherTierRecheckTask = nil
+            refreshPublishedTransport()
+            Haptics.shared.success()
+            showToast("已临时锁定 \(selection.displayName)")
+            return
+        }
+
+        manualRouteEverConnected = false
+        manualRouteConnectedAt = 0
+        pendingManualConnectToast = "已切换至 \(selection.displayName)"
+        showToast("正在切换至 \(selection.displayName)…")
+        evaluatePreferredRoute(forceReconnect: true)
+    }
+
+    func selectAutoRoute() {
+        let wasPinned = manualRouteSelection != nil
+        clearManualRouteState()
+        routeCooldownUntil.removeAll()
+        if isManuallyDisconnected {
+            isManuallyDisconnected = false
+            evaluatePreferredRoute(forceReconnect: true)
+        } else {
+            evaluatePreferredRoute(forceReconnect: !connected)
+        }
+        Haptics.shared.success()
+        showToast(wasPinned ? "已恢复自动优选" : "当前已是自动优选")
+    }
+
+    private func handlePinnedRouteFailure(pinned: ManualRouteSelection, failedKey: String, wasTimeout: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if manualRouteEverConnected && manualRouteConnectedAt > 0 && (now - manualRouteConnectedAt) >= 10.0 {
+            manualRouteFailureCount = 0
+        }
+        manualRouteConnectedAt = 0
+        let stillAvailable = rankedRoutes().contains { candidateMatches($0, selection: pinned) }
+        if manualRouteEverConnected && !wasTimeout && stillAvailable && manualRouteFailureCount < 1 {
+            manualRouteFailureCount += 1
+            routeCooldownUntil.removeValue(forKey: failedKey)
+            scheduleReconnect(fastFailover: true)
+            return
+        }
+        let wasConnectedBefore = manualRouteEverConnected
+        clearManualRouteState()
+        Haptics.shared.error()
+        showToast(wasConnectedBefore
+            ? "\(pinned.displayName) 已断开，已切回自动优选"
+            : "\(pinned.displayName) 连接失败，已切回自动优选")
+        if wasTimeout {
+            evaluatePreferredRoute(forceReconnect: true)
+        } else {
+            let hasBackupReady = rankedRoutes().contains {
+                $0.key != failedKey && (routeCooldownUntil[$0.key] ?? 0) <= now
+            }
+            scheduleReconnect(fastFailover: hasBackupReady)
+        }
+    }
+
     private func clearCooldowns(withPrefix prefix: String) {
         routeCooldownUntil = routeCooldownUntil.filter { !$0.key.hasPrefix(prefix) }
     }
@@ -717,7 +1047,7 @@ final class RemoteClient: ObservableObject {
     private func scheduleHigherTierPromotionCheckIfNeeded() {
         higherTierRecheckTask?.cancel()
         higherTierRecheckTask = nil
-        guard connected, !isManuallyDisconnected else { return }
+        guard connected, !isManuallyDisconnected, manualRouteSelection == nil else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         routeCooldownUntil = routeCooldownUntil.filter { $0.value > now }
@@ -766,9 +1096,25 @@ final class RemoteClient: ObservableObject {
 
     private func chooseRoute() -> RouteCandidate? {
         let candidates = rankedRoutes()
-        guard !candidates.isEmpty else { return nil }
+        guard !candidates.isEmpty else {
+            if let pinned = manualRouteSelection, !isSearchingManualAWDL {
+                clearManualRouteState()
+                Haptics.shared.error()
+                showToast("\(pinned.displayName) 不可用，已切回自动优选")
+            }
+            return nil
+        }
         let now = ProcessInfo.processInfo.systemUptime
         routeCooldownUntil = routeCooldownUntil.filter { $0.value > now }
+
+        if let pinned = manualRouteSelection, !isSearchingManualAWDL {
+            if let matched = candidates.first(where: { candidateMatches($0, selection: pinned) }) {
+                return matched
+            }
+            clearManualRouteState()
+            Haptics.shared.error()
+            showToast("\(pinned.displayName) 不可用，已切回自动优选")
+        }
 
         if let best = candidates.first(where: { routeCooldownUntil[$0.key] == nil }) {
             return best
@@ -790,15 +1136,25 @@ final class RemoteClient: ObservableObject {
 
         // Sticky session: while already connected, NEVER thrash between equal-tier addresses.
         // Only promote automatically when a strictly higher-priority tier becomes available
-        // (e.g., plugging in USB, arriving on home Wi-Fi, or verifying nearby AWDL over 5G Tailscale).
+        // (unless the user explicitly pinned a route that differs from the current active route).
         if connected && !forceReconnect {
-            let liveCandidates = rankedRoutes()
-            if let currentLive = liveCandidates.first(where: { $0.key == activeRouteKey }) {
-                currentRouteTier = currentLive.tier
-                if target.tier >= currentLive.tier {
+            if manualRouteSelection != nil && !isSearchingManualAWDL {
+                if target.key == activeRouteKey {
+                    currentRouteTier = target.tier
                     refreshPublishedTransport()
-                    scheduleHigherTierPromotionCheckIfNeeded()
+                    higherTierRecheckTask?.cancel()
+                    higherTierRecheckTask = nil
                     return
+                }
+            } else {
+                let liveCandidates = rankedRoutes()
+                if let currentLive = liveCandidates.first(where: { $0.key == activeRouteKey }) {
+                    currentRouteTier = currentLive.tier
+                    if target.tier >= currentLive.tier {
+                        refreshPublishedTransport()
+                        scheduleHigherTierPromotionCheckIfNeeded()
+                        return
+                    }
                 }
             }
         }
@@ -830,7 +1186,7 @@ final class RemoteClient: ObservableObject {
             activeTransport = .ponte
         case .lan:
             if Self.isTailscaleOrOffLanTunnel(host: activeHost, isCellularOnly: isCellularOnlyPath) {
-                activeTransport = .tailscale
+                activeTransport = Self.isExplicitTailscaleAddress(activeHost) ? .tailscale : .tunnel
             } else {
                 activeTransport = udpActive ? .lanUDP : .lanWS
             }
@@ -971,6 +1327,7 @@ final class RemoteClient: ObservableObject {
 
     func pauseConnection() {
         isManuallyDisconnected = true
+        clearManualRouteState()
         releaseClamshellKeepalive()
         disconnect(clearReconnect: true)
         lastError = nil
@@ -985,6 +1342,7 @@ final class RemoteClient: ObservableObject {
 
     func switchProfile(_ profile: SavedMacProfile) {
         isManuallyDisconnected = false
+        clearManualRouteState()
         releaseClamshellKeepalive()
         disconnect(clearReconnect: true)
 
@@ -1125,11 +1483,13 @@ final class RemoteClient: ObservableObject {
             if let next = profiles.first {
                 switchProfile(next)
             } else {
+                clearManualRouteState()
                 releaseClamshellKeepalive()
                 disconnect(clearReconnect: true)
                 state = TVState()
                 interaction = InteractionInfo()
                 activeProfileID = ""
+                activeRouteKey = ""
                 isSwitchingProfile = true
                 host = ""
                 extraHosts = []
@@ -1183,6 +1543,7 @@ final class RemoteClient: ObservableObject {
 
     func connect() {
         isManuallyDisconnected = false
+        clearManualRouteState()
         routeCooldownUntil.removeAll()
         evaluatePreferredRoute(forceReconnect: true)
     }
@@ -1193,11 +1554,44 @@ final class RemoteClient: ObservableObject {
 
         var comps = URLComponents()
         comps.scheme = "ws"
-        comps.host = activeHost
+        comps.host = Self.urlHostLiteral(activeHost)
         comps.port = activePort
         comps.path = "/ws"
         comps.queryItems = [URLQueryItem(name: "token", value: token)]
-        guard let url = comps.url else { return }
+        guard let url = comps.url else {
+            let failedKey = activeRouteKey
+            let failedKind = currentRouteKind
+            let failedTier = currentRouteTier
+            lastError = "无效的连接地址：\(activeHost):\(activePort)"
+            let now = ProcessInfo.processInfo.systemUptime
+            if !failedKey.isEmpty {
+                routeCooldownUntil[failedKey] = now + routeCooldownSec
+            }
+            if let pinned = manualRouteSelection,
+               !isSearchingManualAWDL,
+               routeKeyMatchesSelection(key: failedKey, kind: failedKind, tier: failedTier, selection: pinned) {
+                handlePinnedRouteFailure(pinned: pinned, failedKey: failedKey, wasTimeout: false)
+            } else {
+                let otherCandidates = rankedRoutes().filter { $0.key != failedKey }
+                if !otherCandidates.isEmpty {
+                    let hasBackupReady = otherCandidates.contains { (routeCooldownUntil[$0.key] ?? 0) <= now }
+                    if hasBackupReady {
+                        scheduleReconnect(fastFailover: true)
+                    } else {
+                        let earliestExpiry = otherCandidates.compactMap { routeCooldownUntil[$0.key] }.min() ?? (now + 1.0)
+                        let waitSec = max(0.5, (earliestExpiry - now) + 0.1)
+                        reconnectTask?.cancel()
+                        reconnectTask = Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(waitSec))
+                            guard let self, !Task.isCancelled else { return }
+                            self.reconnectTask = nil
+                            self.evaluatePreferredRoute(forceReconnect: true)
+                        }
+                    }
+                }
+            }
+            return
+        }
 
         let task = session.webSocketTask(with: url)
         wsTask = task
@@ -1229,9 +1623,18 @@ final class RemoteClient: ObservableObject {
         routeFailoverTask = nil
         let attemptedKey = activeRouteKey
         let attemptedKind = currentRouteKind
+        let attemptedTier = currentRouteTier
+        let attemptedPinned = manualRouteSelection
         let candidateCount = rankedRoutes().count
-        if candidateCount > 1 {
-            let failoverMs = attemptedKind == .p2p ? 4500 : 2500
+        if candidateCount > 1 || (attemptedPinned != nil && !isSearchingManualAWDL) {
+            let failoverMs: Int
+            if attemptedKind == .ponte {
+                failoverMs = attemptedPinned != nil ? 5000 : 3500
+            } else if attemptedKind == .p2p {
+                failoverMs = 4500
+            } else {
+                failoverMs = attemptedPinned != nil ? 3500 : 2500
+            }
             routeFailoverTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(failoverMs))
                 guard let self, !Task.isCancelled else { return }
@@ -1241,10 +1644,16 @@ final class RemoteClient: ObservableObject {
                         self.p2pAvailable = false
                         self.p2pUDPActive = false
                         self.p2pBridge.invalidateVerifiedAndReprobe()
-                    } else if !self.bonjourLANHost.isEmpty && attemptedKey == "lan:\(self.bonjourLANHost):\(self.bonjourLANPort)" {
+                    } else if !self.bonjourLANHost.isEmpty && attemptedKey == "lan:\(self.bonjourLANHost.lowercased()):\(self.bonjourLANPort)" {
                         self.bonjourLANBridge.invalidateVerifiedAndReprobe()
                     }
-                    self.evaluatePreferredRoute(forceReconnect: true)
+                    if let pinned = self.manualRouteSelection,
+                       !self.isSearchingManualAWDL,
+                       self.routeKeyMatchesSelection(key: attemptedKey, kind: attemptedKind, tier: attemptedTier, selection: pinned) {
+                        self.handlePinnedRouteFailure(pinned: pinned, failedKey: attemptedKey, wasTimeout: true)
+                    } else {
+                        self.evaluatePreferredRoute(forceReconnect: true)
+                    }
                 }
             }
         }
@@ -1309,6 +1718,17 @@ final class RemoteClient: ObservableObject {
                         self.routeFailoverTask?.cancel()
                         self.routeFailoverTask = nil
                         self.routeCooldownUntil.removeValue(forKey: self.activeRouteKey)
+                        if let pinned = self.manualRouteSelection,
+                           !self.isSearchingManualAWDL,
+                           self.routeKeyMatchesSelection(key: self.activeRouteKey, kind: self.currentRouteKind, tier: self.currentRouteTier, selection: pinned) {
+                            self.manualRouteEverConnected = true
+                            self.manualRouteConnectedAt = ProcessInfo.processInfo.systemUptime
+                            if let toastMsg = self.pendingManualConnectToast {
+                                self.pendingManualConnectToast = nil
+                                Haptics.shared.success()
+                                self.showToast(toastMsg)
+                            }
+                        }
                         self.refreshPublishedTransport()
                         self.scheduleHigherTierPromotionCheckIfNeeded()
                     }
@@ -1319,6 +1739,7 @@ final class RemoteClient: ObservableObject {
                 case .failure(let err):
                     let failedKey = self.activeRouteKey
                     let failedKind = self.currentRouteKind
+                    let failedTier = self.currentRouteTier
                     self.wsMoveInFlight = false
                     self.wsPendingMoveDX = 0
                     self.wsPendingMoveDY = 0
@@ -1336,7 +1757,7 @@ final class RemoteClient: ObservableObject {
                             self.p2pAvailable = false
                             self.p2pUDPActive = false
                             self.p2pBridge.invalidateVerifiedAndReprobe()
-                        } else if !self.bonjourLANHost.isEmpty && failedKey == "lan:\(self.bonjourLANHost):\(self.bonjourLANPort)" {
+                        } else if !self.bonjourLANHost.isEmpty && failedKey == "lan:\(self.bonjourLANHost.lowercased()):\(self.bonjourLANPort)" {
                             self.bonjourLANBridge.invalidateVerifiedAndReprobe()
                         }
                     }
@@ -1344,6 +1765,12 @@ final class RemoteClient: ObservableObject {
                         self.p2pBridge.kickDiscoveryIfUnverified()
                     }
                     self.closeUDP()
+                    if let pinned = self.manualRouteSelection,
+                       !self.isSearchingManualAWDL,
+                       self.routeKeyMatchesSelection(key: failedKey, kind: failedKind, tier: failedTier, selection: pinned) {
+                        self.handlePinnedRouteFailure(pinned: pinned, failedKey: failedKey, wasTimeout: false)
+                        return
+                    }
                     let hasBackupReady = self.rankedRoutes().contains {
                         $0.key != failedKey && (self.routeCooldownUntil[$0.key] ?? 0) <= now
                     }
@@ -1829,7 +2256,7 @@ final class RemoteClient: ObservableObject {
             isExtendedMouseButton(command.value) && !supportsExtendedMouseButtons {
             return
         }
-        let h = activeHost.isEmpty ? host : activeHost
+        let h = Self.urlHostLiteral(activeHost.isEmpty ? host : activeHost)
         let p = activePort > 0 ? activePort : tcpPort
         guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/command") else { return }
         var req = URLRequest(url: url)
@@ -1859,7 +2286,7 @@ final class RemoteClient: ObservableObject {
 
     /// Queries Mac's real-time lock screen & clamshell state via `/api/debug`.
     func fetchMacWakeStatus() async -> MacWakeStatus {
-        let h = activeHost.isEmpty ? host : activeHost
+        let h = Self.urlHostLiteral(activeHost.isEmpty ? host : activeHost)
         let p = activePort > 0 ? activePort : tcpPort
         guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/debug") else {
             return MacWakeStatus(screenLocked: nil, clamshellClosed: nil)
@@ -1890,9 +2317,9 @@ final class RemoteClient: ObservableObject {
     }
 
     func fetchMeta(url rawURL: String) async throws -> SiteMeta {
-        let h = activeHost.isEmpty ? host : activeHost
+        let h = Self.urlHostLiteral(activeHost.isEmpty ? host : activeHost)
         let p = activePort > 0 ? activePort : tcpPort
-        guard let url = URL(string: "http://\(h):\(p)/api/meta") else {
+        guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/meta") else {
             throw URLError(.badURL)
         }
         var req = URLRequest(url: url)
@@ -1911,7 +2338,7 @@ final class RemoteClient: ObservableObject {
     // MARK: - Mac Running Apps & Bidirectional Clipboard Sync
 
     func fetchRunningApps() async {
-        let h = activeHost.isEmpty ? host : activeHost
+        let h = Self.urlHostLiteral(activeHost.isEmpty ? host : activeHost)
         let p = activePort > 0 ? activePort : tcpPort
         guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/apps") else { return }
         var req = URLRequest(url: url)
@@ -1931,7 +2358,7 @@ final class RemoteClient: ObservableObject {
     }
 
     func activateRunningApp(_ app: MacRunningApp, moveToDisplayID: Int? = nil) async {
-        let h = activeHost.isEmpty ? host : activeHost
+        let h = Self.urlHostLiteral(activeHost.isEmpty ? host : activeHost)
         let p = activePort > 0 ? activePort : tcpPort
         guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/apps/activate") else { return }
         struct ReqBody: Encodable {
@@ -1963,7 +2390,7 @@ final class RemoteClient: ObservableObject {
     }
 
     func pullMacClipboardToPhone() async {
-        let h = activeHost.isEmpty ? host : activeHost
+        let h = Self.urlHostLiteral(activeHost.isEmpty ? host : activeHost)
         let p = activePort > 0 ? activePort : tcpPort
         guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/clipboard") else { return }
         var req = URLRequest(url: url)
@@ -1996,7 +2423,7 @@ final class RemoteClient: ObservableObject {
             showToast("本机剪贴板为空")
             return
         }
-        let h = activeHost.isEmpty ? host : activeHost
+        let h = Self.urlHostLiteral(activeHost.isEmpty ? host : activeHost)
         let p = activePort > 0 ? activePort : tcpPort
         guard !h.isEmpty, let url = URL(string: "http://\(h):\(p)/api/clipboard") else { return }
         var req = URLRequest(url: url)
